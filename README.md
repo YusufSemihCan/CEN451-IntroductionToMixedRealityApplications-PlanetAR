@@ -14,7 +14,10 @@ Point your phone at a table or the floor, pick a planet (or the whole Solar Syst
 - Pick from a catalog with animated thumbnails: the Sun, all 8 planets, or the full Solar System
 - A live preview follows a reticle in the middle of the screen. Tap **Place here**, or tap the exact spot you want
 - The reticle's colour shows how good the spot is: cyan = detected surface, amber = estimated surface, white = mid-air
-- Still works on shiny, glass or plain surfaces: it extends a partly detected table, or places objects in mid-air, so placing never silently fails
+- Still works on shiny, glass, dark or plain surfaces: it extends a partly detected table, or places objects in mid-air, so placing never silently fails
+- Dark or glossy floors (for example dark ceramic tiles): once any patch of the floor is detected, the whole floor is usable (up to 5 m from that patch)
+- Surfaces stay usable while they are out of view (paused tracking)
+- While placing, **− Size +** above the bar sets the size before dropping the object
 - Detected surfaces are drawn as a subtle dot grid that brightens around the reticle
 - Every object gets its own AR anchor, so it stays fixed in the room while you walk around
 - Place up to 7 objects at once, including the same planet as many times as you like
@@ -24,8 +27,10 @@ Point your phone at a table or the floor, pick a planet (or the whole Solar Syst
 - Tap an object to select it and open its info card
 - Drag an object to move it; drag on empty space to rotate the selection
 - Pinch with two fingers to resize, twist to rotate
+- Or resize with the card's **Size** slider and − / + buttons (16 %–600 %)
 - Objects close together or overlapping? Tap the same spot again to cycle through them
-- The card has **Facts**, **Move**, **Copy** (places another one with the same size and rotation) and **Delete**
+- The card has **Facts**, **Move**, **Copy** (places another one with the same size and rotation), **Reset** (original size and rotation) and **Delete**
+- Inside a Solar System, the card's ‹ › arrows step through the Sun and planets without having to tap each one
 - Tap empty space to deselect
 
 ### Planets
@@ -41,15 +46,24 @@ Point your phone at a table or the floor, pick a planet (or the whole Solar Syst
 
 ### Realism
 
-- **Occlusion:** detected real surfaces hide planets behind them (for example behind a wall, or under a table seen from below)
+- **Occlusion:** detected real surfaces hide planets behind them (for example behind a wall, or under a table seen from below). Name labels behind a surface are hidden too, and hidden planets can't be tapped through it
+  - Walls are usually detected only in patches, so each detected wall occludes 1.5 m beyond its patch
+  - Limitation: only surfaces that ARCore/ARKit detected as planes occlude. Plain walls that were never detected, furniture and people don't, because PocketAR doesn't expose a depth map. Point the phone at a wall for a moment (posters, frames and texture help) so it gets detected
 - **Shadows:** planets cast soft shadows onto the real surface under them, from an imaginary ceiling light
 
 ### Settings
 
 - Toggle orbits & axes, name labels, occlusion, shadows, and always showing detected surfaces
-- Time speed: ¼×, 1×, 4×, 16×, plus a pause/play button
+- Time speed: ¼×, 1×, 4×, 16×. The speed chip on the bottom bar steps through them in one tap, next to pause/play
+- **UI size:** Small, Normal, Large or Huge (remembered between runs)
 - **Rescan room** restarts AR, **Remove all** clears every object
-- Tips for surfaces that are hard to detect
+- Fold-out tips for surfaces that are hard to detect
+
+### Look and layout
+
+- Cosmic theme: deep-space panels with nebula glows and stars, violet → cyan gradient buttons, glowing planet thumbnails
+- In landscape, sheets and the info card dock to the right so the object in the middle stays visible
+- Long sheets scroll on short screens; facts are shown as compact tiles
 
 ### Status and help
 
@@ -74,8 +88,10 @@ Point your phone at a table or the floor, pick a planet (or the whole Solar Syst
 The app can set up a scene on its own and save a screenshot, using command-line user arguments:
 
 ```
-godot -- --demo=<catalog|settings|placing|place|air|info|multi> [--view=Earth] [--shot=out.png] [--ui-scale=2]
+godot -- --demo=<catalog|settings|placing|place|air|info|multi|under|under_off> [--view=Earth] [--shot=out.png] [--ui-scale=2] [--ui-size=0-3]
 ```
+
+`under` pushes the placed object below the desk to check occlusion (it should be hidden). `under_off` shows the same scene with occlusion off. `--ui-size` previews a UI size without saving it.
 
 ## Documentation
 

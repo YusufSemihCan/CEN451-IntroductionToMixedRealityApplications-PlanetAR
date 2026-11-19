@@ -152,6 +152,10 @@ func set_labels_visible(on: bool) -> void:
 		label.visible = on
 
 
+func get_labels() -> Array[Label3D]:
+	return _labels
+
+
 func _set_highlight(index: int, on: bool) -> void:
 	var holder: Node3D = _holders[index]
 	var ring: Node = holder.get_node_or_null("Selection")

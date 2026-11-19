@@ -40,7 +40,13 @@ const SYSTEM_FACTS: Dictionary = {
 	"Sizes & distances": "compressed to fit a table",
 }
 const SYSTEM_BLURB: String = "Tap any planet for its facts. Speed time up in Settings to watch Mercury lap Neptune."
-const SURFACE_TIPS: String = "Shiny, glass and plain white surfaces are hard to detect. Add light, move the phone slowly from side to side, or put a magazine or a patterned cloth on the table. If nothing is found you can still place objects in mid-air."
+const SURFACE_TIPS: String = "Shiny, glass, dark and plain surfaces (glossy or dark tiles, black desks, white tables) are hard to detect. Turn on more light, hold the phone 0.5–1 m away and move it slowly from side to side, and aim at edges, grout lines or a rug. Once any patch of the floor is found, the rest of the floor works too (amber = estimated). A magazine or a patterned cloth helps on tables. If nothing is found you can still place objects in mid-air."
+## UI size setting: multiplier on the automatic screen scale.
+const UI_SCALES: Array[float] = [0.8, 1.0, 1.2, 1.4]
+const UI_SCALE_NAMES: Array[String] = ["Small", "Normal", "Large", "Huge"]
+const SETTINGS_PATH: String = "user://settings.cfg"
+## One tap on a size − / + button changes the size by this factor.
+const SIZE_STEP: float = 1.15
 
 ## Shorter names for the card's fact tiles.
 const FACT_KEYS: Dictionary = {
@@ -78,6 +84,7 @@ var show_orbits: bool = true
 var show_labels: bool = true
 var always_show_surfaces: bool = false
 var show_shadows: bool = true
+var ui_scale_index: int = 1        # index into UI_SCALES, saved in SETTINGS_PATH
 
 # --- touch
 var _touches: Dictionary = {}      # finger index -> view-local position
@@ -132,6 +139,12 @@ var surfaces_toggle: CheckButton
 var occlusion_toggle: CheckButton
 var shadows_toggle: CheckButton
 var speed_buttons: Array[Button] = []
+var ui_scale_buttons: Array[Button] = []
+var size_slider: HSlider           # card: size of the selected object (log scale)
+var size_value: Label
+var size_pill: PanelContainer      # while placing: − size +
+var placing_size_value: Label
+var _size_syncing: bool = false    # updating the slider from code, not from the user
 var _blocks: Array[Control] = []   # HUD areas that own touches
 var _card_key: String = ""
 var _hint_text: String = ""
@@ -159,6 +172,10 @@ func _ready() -> void:
 		elif arg.begins_with("--ui-scale="):
 			_forced_scale = arg.get_slice("=", 1).to_float()
 	_touch_from_mouse = ProjectSettings.get_setting("input_devices/pointing/emulate_touch_from_mouse", false)
+	_load_settings()
+	for arg: String in OS.get_cmdline_user_args():
+		if arg.begins_with("--ui-size="):   # screenshots: Settings → UI size, not saved
+			ui_scale_index = clampi(arg.get_slice("=", 1).to_int(), 0, UI_SCALES.size() - 1)
 	_start_ar()
 	get_viewport().size_changed.connect(_queue_rebuild)
 	if _demo != "":
@@ -261,7 +278,17 @@ func _process(delta: float) -> void:
 	else:
 		reticle.visible = false
 	overlay.visible = pending != null or always_show_surfaces
+	_update_label_occlusion()
 	_update_hint()
+
+
+## Name labels skip the depth test (a planet must not hide its own name), so real surfaces can't
+## hide them either: hide each label whose position is behind a detected wall or table.
+func _update_label_occlusion() -> void:
+	var eye: Vector3 = ar.camera.global_position
+	for p: Placement in _all_objects():
+		for label: Label3D in p.content.get_labels():
+			label.visible = show_labels and not occluder.blocks(eye, label.global_position)
 
 
 # ================================================================ objects
@@ -447,6 +474,8 @@ func _pick_all(point: Vector2) -> Array[Dictionary]:
 		for target: Dictionary in p.content.pick_targets():
 			var centre: Vector3 = target.centre
 			var radius: float = target.radius
+			if occluder.blocks(ray.origin, centre):
+				continue   # hidden behind a real wall or table: can't be tapped through it
 			var t: float = ARContent.ray_sphere(ray.origin, ray.direction, centre, radius)
 			if t >= 0.0:
 				hits.append({"placement": p, "index": target.index, "distance": t})
@@ -579,13 +608,9 @@ func _unhandled_input(event: InputEvent) -> void:
 					return   # arrives again as a touch
 				_on_tap(ar.view_point(mb.position))
 			MOUSE_BUTTON_WHEEL_UP:
-				if target != null:
-					target.scale *= 1.1
-					target.apply_transform()
+				_resize(target, 1.1)
 			MOUSE_BUTTON_WHEEL_DOWN:
-				if target != null:
-					target.scale /= 1.1
-					target.apply_transform()
+				_resize(target, 1.0 / 1.1)
 			_:
 				return
 		get_viewport().set_input_as_handled()
@@ -714,6 +739,27 @@ func _update_pinch() -> void:
 	_pinch_target.yaw = _pinch_yaw - angle_difference(_pinch_angle, (b - a).angle())
 	_pinch_target.scale = _pinch_scale * a.distance_to(b) / _pinch_dist
 	_pinch_target.apply_transform()
+	_sync_size_ui()
+
+
+## Grow ([param factor] > 1) or shrink [param p] (buttons, slider steps, mouse wheel).
+func _resize(p: Placement, factor: float) -> void:
+	if p == null:
+		return
+	p.scale *= factor
+	p.apply_transform()
+	_sync_size_ui()
+
+
+## Show the current size in the card's slider and the placing pill.
+func _sync_size_ui() -> void:
+	if size_slider != null and selected != null:
+		_size_syncing = true
+		size_slider.value = log(selected.scale)
+		_size_syncing = false
+		size_value.text = "%d%%" % selected.size_percent()
+	if placing_size_value != null and pending != null:
+		placing_size_value.text = "Size %d%%" % pending.size_percent()
 
 
 # ================================================================ settings
@@ -742,6 +788,27 @@ func _set_labels(on: bool) -> void:
 	show_labels = on
 	for p: Placement in _all_objects():
 		p.content.set_labels_visible(on)
+
+
+func _set_ui_scale(index: int) -> void:
+	if index == ui_scale_index:
+		return
+	ui_scale_index = index
+	_save_settings()
+	_queue_rebuild()   # the open Settings sheet is rebuilt at the new size and stays open
+
+
+func _load_settings() -> void:
+	var config := ConfigFile.new()
+	if config.load(SETTINGS_PATH) == OK:
+		ui_scale_index = clampi(int(config.get_value("ui", "scale_index", ui_scale_index)), 0, UI_SCALES.size() - 1)
+
+
+func _save_settings() -> void:
+	var config := ConfigFile.new()
+	config.load(SETTINGS_PATH)   # keep any other keys
+	config.set_value("ui", "scale_index", ui_scale_index)
+	config.save(SETTINGS_PATH)
 
 
 func _all_objects() -> Array[Placement]:
@@ -865,7 +932,10 @@ func _compute_scale(view: Vector2) -> float:
 	else:
 		scale = minf(view.x, view.y) / 720.0
 	# Make sure the HUD still fits on the short side of the screen.
-	return clampf(minf(scale, minf(view.x, view.y) / 340.0), 0.75, 4.0)
+	scale = clampf(minf(scale, minf(view.x, view.y) / 340.0), 0.75, 4.0)
+	# The user's UI size on top. Larger sizes may use more of the screen (down to ~280 dp wide).
+	var short_side: float = minf(view.x, view.y)
+	return clampf(scale * UI_SCALES[ui_scale_index], 0.6, maxf(scale, short_side / 280.0))
 
 
 func _hint_max_width() -> float:
@@ -899,6 +969,7 @@ func _build_ui() -> void:
 	s = _compute_scale(view)
 	_blocks.clear()
 	speed_buttons.clear()
+	ui_scale_buttons.clear()
 	_hint_text = ""
 	_card_key = ""
 	_pending_key = -2
@@ -943,6 +1014,8 @@ func _build_ui() -> void:
 	column.add_child(_docked(card_panel))
 	bar_idle = _build_idle_bar()
 	column.add_child(_centered(bar_idle))
+	size_pill = _build_size_pill()
+	column.add_child(_centered(size_pill))
 	bar_placing = _build_placing_bar()
 	column.add_child(_centered(bar_placing))
 
@@ -1146,6 +1219,73 @@ func _build_placing_bar() -> PanelContainer:
 	return bar
 
 
+## While placing: shrink / grow the preview before dropping it.
+func _build_size_pill() -> PanelContainer:
+	var pill := PanelContainer.new()
+	pill.theme_type_variation = "BarPanel"
+	_block(pill)
+	var row := _hbox(4)
+	pill.add_child(row)
+	var smaller := UiKit.button("", "minus", "GhostButton", s)
+	smaller.tooltip_text = "Smaller"
+	smaller.pressed.connect(func() -> void: _resize(pending, 1.0 / SIZE_STEP))
+	row.add_child(smaller)
+	placing_size_value = _label("Size 100%", "SmallLabel")
+	placing_size_value.custom_minimum_size.x = 84 * s
+	placing_size_value.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	placing_size_value.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(placing_size_value)
+	var bigger := UiKit.button("", "plus", "GhostButton", s)
+	bigger.tooltip_text = "Bigger"
+	bigger.pressed.connect(func() -> void: _resize(pending, SIZE_STEP))
+	row.add_child(bigger)
+	return pill
+
+
+## Card row: − [slider] + 100 %. The slider works on log(scale), so every step feels the same.
+func _build_size_row() -> HBoxContainer:
+	var row := _hbox(4)
+	var icon := TextureRect.new()
+	icon.texture = UiKit.icon("resize", 20 * s)
+	icon.modulate = UiKit.MUTED
+	icon.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+	icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	icon.tooltip_text = "Size"
+	row.add_child(icon)
+	var smaller := UiKit.button("", "minus", "GhostButton", s)
+	smaller.tooltip_text = "Smaller"
+	smaller.custom_minimum_size = Vector2(40, 40) * s
+	smaller.pressed.connect(func() -> void: _resize(selected, 1.0 / SIZE_STEP))
+	row.add_child(smaller)
+	size_slider = HSlider.new()
+	size_slider.min_value = log(Placement.MIN_SCALE)
+	size_slider.max_value = log(Placement.MAX_SCALE)
+	size_slider.step = 0.0
+	size_slider.focus_mode = Control.FOCUS_NONE
+	size_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	size_slider.custom_minimum_size.y = 36 * s
+	size_slider.value_changed.connect(func(value: float) -> void:
+		if _size_syncing or selected == null:
+			return
+		selected.scale = exp(value)
+		selected.apply_transform()
+		size_value.text = "%d%%" % selected.size_percent())
+	row.add_child(size_slider)
+	var bigger := UiKit.button("", "plus", "GhostButton", s)
+	bigger.tooltip_text = "Bigger"
+	bigger.custom_minimum_size = Vector2(40, 40) * s
+	bigger.pressed.connect(func() -> void: _resize(selected, SIZE_STEP))
+	row.add_child(bigger)
+	size_value = _label("100%", "SmallLabel")
+	size_value.custom_minimum_size.x = 48 * s
+	size_value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	size_value.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(size_value)
+	return row
+
+
 # --- catalog sheet
 func _build_catalog(view: Vector2) -> PanelContainer:
 	var panel := PanelContainer.new()
@@ -1242,7 +1382,8 @@ func _build_settings(view: Vector2) -> PanelContainer:
 	var box := _vbox(4)
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.add_child(box)
-	_cap_height(scroll, box, maxf(120.0 * s, view.y - 190.0 * s))
+	# Room left after the margins, hint, sheet header and the Rescan / Remove row.
+	_cap_height(scroll, box, maxf(100.0 * s, view.y - 240.0 * s))
 
 	orbits_toggle = _toggle("Orbits & axes", "orbit", _set_orbits)
 	labels_toggle = _toggle("Name labels", "tag", _set_labels)
@@ -1274,6 +1415,25 @@ func _build_settings(view: Vector2) -> PanelContainer:
 		speeds.add_child(b)
 		speed_buttons.append(b)
 	box.add_child(speeds)
+
+	box.add_child(HSeparator.new())
+	box.add_child(_section("UI SIZE"))
+	var sizes := _hbox(6)
+	var size_group := ButtonGroup.new()
+	for i in UI_SCALES.size():
+		var b := Button.new()
+		b.text = UI_SCALE_NAMES[i]
+		b.theme_type_variation = "SegmentButton"
+		b.focus_mode = Control.FOCUS_NONE
+		b.toggle_mode = true
+		b.button_group = size_group
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.custom_minimum_size.y = 42 * s
+		b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		b.pressed.connect(func() -> void: _set_ui_scale(i))
+		sizes.add_child(b)
+		ui_scale_buttons.append(b)
+	box.add_child(sizes)
 
 	box.add_child(HSeparator.new())
 	# Surface tips: folded away until needed.
@@ -1388,6 +1548,8 @@ func _build_card(view: Vector2) -> PanelContainer:
 	facts_blurb.custom_minimum_size.x = width - 48.0 * s
 	facts.add_child(facts_blurb)
 
+	box.add_child(_build_size_row())
+
 	# Actions: icon above a short caption, so nothing gets cut off on narrow phones.
 	var actions := _hbox(6)
 	box.add_child(actions)
@@ -1413,6 +1575,7 @@ func _build_card(view: Vector2) -> PanelContainer:
 			selected.scale = Placement.DEFAULT_SCALE
 			selected.yaw = 0.0
 			selected.apply_transform()
+			_sync_size_ui()
 			_toast("Size and rotation reset."))
 	actions.add_child(reset)
 	var delete := UiKit.tool_button("Delete", "trash", "ToolDangerButton", s)
@@ -1439,6 +1602,10 @@ func _refresh_ui() -> void:
 	card_panel.visible = not placing and sheet == Sheet.NONE and selected != null
 	bar_idle.visible = not placing and sheet == Sheet.NONE and selected == null
 	bar_placing.visible = placing
+	size_pill.visible = placing
+	for i in ui_scale_buttons.size():
+		ui_scale_buttons[i].set_pressed_no_signal(i == ui_scale_index)
+	_sync_size_ui()
 	pause_button.icon = UiKit.icon("play" if paused else "pause", 22 * s)
 	speed_chip.text = SPEED_NAMES[speed_index]
 	speed_chip.modulate.a = 0.45 if paused else 1.0
@@ -1557,6 +1724,13 @@ func _run_demo() -> void:
 			_begin_add(_demo_view)
 			await get_tree().create_timer(0.3).timeout
 			_confirm_place(_desk_point(Vector3.ZERO))
+		"under", "under_off":   # occlusion check: an object pushed below the desk must be hidden by it (label too)
+			occluder.visible = _demo == "under"   # "under_off" shows what it would look like without
+			_begin_add(_demo_view)
+			await get_tree().create_timer(0.3).timeout
+			_confirm_place(_desk_point(Vector3.ZERO))
+			_select(null)
+			placements[0].rig.global_position.y -= 0.35
 		"info":
 			_begin_add(VIEW_ALL)
 			await get_tree().create_timer(0.3).timeout

@@ -171,6 +171,22 @@ static func _flat_styles(theme: Theme, type: String, normal: StyleBoxFlat, hover
 	_button_styles(theme, type, normal, hover, pressed, disabled)
 
 
+## Fully round (pill / circle) button styles. [param fills] and [param borders] are
+## [normal, hover, pressed, disabled].
+static func _round_styles(theme: Theme, type: String, s: float, pad_h: float, pad_v: float, fills: Array, borders: Array) -> void:
+	var boxes: Array[StyleBox] = []
+	for i in 4:
+		var box := CosmicBox.new()
+		box.radius = 999.0   # clamped to half the button's height
+		box.color_a = fills[i]
+		box.color_b = fills[i]
+		box.border_top = borders[i]
+		box.border_bottom = Color(borders[i], (borders[i] as Color).a * 0.6)
+		box.border_width = maxf(1.0, s) if (borders[i] as Color).a > 0.0 else 0.0
+		boxes.append(_pad(box, pad_h, pad_v))
+	_button_styles(theme, type, boxes[0], boxes[1], boxes[2], boxes[3])
+
+
 static func _button_colors(theme: Theme, type: String, color: Color) -> void:
 	for item: String in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color",
 			"icon_normal_color", "icon_hover_color", "icon_pressed_color", "icon_hover_pressed_color", "icon_focus_color"]:
@@ -250,29 +266,28 @@ static func make_theme(s: float) -> Theme:
 
 	# Round icon button (bar)
 	theme.set_type_variation("IconButton", "Button")
-	# Radius = half the 48 dp height: a larger radius plus a border leaves a seam in StyleBoxFlat.
-	var round_box := glass_box(s, 24 * s, Color(0.62, 0.58, 1.0, 0.1), Color(0.75, 0.72, 1.0, 0.16))
-	_pad(round_box, 13 * s, 13 * s)
-	_flat_styles(theme, "IconButton", round_box, Color(0.62, 0.58, 1.0, 0.2), Color(0.62, 0.58, 1.0, 0.3), Color(0.62, 0.58, 1.0, 0.04),
-		Color(0.75, 0.72, 1.0, 0.34), Color(ACCENT, 0.6))
+	# Drawn with CosmicBox: StyleBoxFlat leaves a seam on fully round shapes that have a border.
+	var lav := Color(0.62, 0.58, 1.0)
+	var lav_rim := Color(0.75, 0.72, 1.0)
+	_round_styles(theme, "IconButton", s, 13 * s, 13 * s,
+		[Color(lav, 0.1), Color(lav, 0.2), Color(lav, 0.3), Color(lav, 0.04)],
+		[Color(lav_rim, 0.18), Color(lav_rim, 0.36), Color(ACCENT, 0.6), Color(lav_rim, 0.07)])
 	_button_colors(theme, "IconButton", TEXT)
 
 	# Speed chip in the bar: like an icon button, but the text is the speed
 	theme.set_type_variation("ChipButton", "IconButton")
-	var chip := round_box.duplicate() as StyleBoxFlat
-	chip.bg_color = Color(ACCENT, 0.1)
-	chip.border_color = Color(ACCENT, 0.32)
-	_pad(chip, 10 * s, 11 * s)
-	_flat_styles(theme, "ChipButton", chip, Color(ACCENT, 0.18), Color(ACCENT, 0.28), Color(ACCENT, 0.04),
-		Color(ACCENT, 0.5), Color(ACCENT, 0.7))
+	_round_styles(theme, "ChipButton", s, 10 * s, 11 * s,
+		[Color(ACCENT, 0.1), Color(ACCENT, 0.18), Color(ACCENT, 0.28), Color(ACCENT, 0.04)],
+		[Color(ACCENT, 0.34), Color(ACCENT, 0.5), Color(ACCENT, 0.7), Color(ACCENT, 0.12)])
 	_button_colors(theme, "ChipButton", ACCENT)
 	theme.set_font_size("font_size", "ChipButton", int(15 * s))
 	theme.set_font("font", "ChipButton", _spaced_font(0.4 * s, 0.4))
 
 	# Ghost: no background (close / arrows)
 	theme.set_type_variation("GhostButton", "Button")
-	var ghost := _box(Color(1, 1, 1, 0.0), 24 * s, 8 * s, 8 * s)
-	_flat_styles(theme, "GhostButton", ghost, Color(0.7, 0.66, 1.0, 0.12), Color(0.7, 0.66, 1.0, 0.22), Color(1, 1, 1, 0.0))
+	_round_styles(theme, "GhostButton", s, 8 * s, 8 * s,
+		[Color(1, 1, 1, 0.0), Color(0.7, 0.66, 1.0, 0.12), Color(0.7, 0.66, 1.0, 0.22), Color(1, 1, 1, 0.0)],
+		[Color(1, 1, 1, 0.0), Color(1, 1, 1, 0.0), Color(1, 1, 1, 0.0), Color(1, 1, 1, 0.0)])
 	_button_colors(theme, "GhostButton", MUTED)
 	theme.set_color("font_hover_color", "GhostButton", TEXT)
 	theme.set_color("icon_hover_color", "GhostButton", TEXT)

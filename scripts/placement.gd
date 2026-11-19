@@ -105,6 +105,11 @@ func apply_transform() -> void:
 
 
 ## Height of the content's origin above the base, in metres.
+## Size shown to the user: 100 % is the size a new object starts at.
+func size_percent() -> int:
+	return roundi(scale / DEFAULT_SCALE * 100.0)
+
+
 func lift_world() -> float:
 	return content.get_lift() * scale
 

@@ -131,6 +131,10 @@ func set_labels_visible(on: bool) -> void:
 	_label.visible = on
 
 
+func get_labels() -> Array[Label3D]:
+	return [_label]
+
+
 func get_lift() -> float:
 	return SIZE * 1.1 + 0.04
 
