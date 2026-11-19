@@ -2,15 +2,19 @@ class_name PlanetThumb
 extends Control
 ## Small animated picture of a body for the HUD: the real texture wrapped onto a lit sphere by
 ## shaders/planet_thumb.gdshader. Index -1 draws a tiny Solar System instead.
+## With [param with_halo] the body is drawn a little smaller inside a soft glow of its own colour.
 
 const SHADER: Shader = preload("res://shaders/planet_thumb.gdshader")
+const HALO_STEPS: int = 12
 
 var index: int
+var halo: bool
 var _time: float = 0.0
 
 
-func _init(body_index: int = -1, px: float = 56.0) -> void:
+func _init(body_index: int = -1, px: float = 56.0, with_halo: bool = false) -> void:
 	index = body_index
+	halo = with_halo
 	custom_minimum_size = Vector2(px, px)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 
@@ -32,6 +36,8 @@ func _ready() -> void:
 	mat.set_shader_parameter("tilt", deg_to_rad(float(data.tilt_deg)))
 	sphere.material = mat
 	var k: float = 0.6 if rings else (0.78 if emissive else 0.9)
+	if halo and not rings:
+		k *= 0.8
 	sphere.anchor_left = (1.0 - k) * 0.5
 	sphere.anchor_top = (1.0 - k) * 0.5
 	sphere.anchor_right = 1.0 - (1.0 - k) * 0.5
@@ -50,6 +56,11 @@ func _process(delta: float) -> void:
 func _draw() -> void:
 	var c: Vector2 = size * 0.5
 	var r: float = minf(size.x, size.y) * 0.5
+	if halo:
+		var tint: Color = PlanetData.BODIES[index].color if index >= 0 else Color(0.62, 0.5, 1.0)
+		for i in HALO_STEPS:
+			var t: float = float(i) / HALO_STEPS
+			draw_circle(c, r * lerpf(1.0, 0.45, t), Color(tint, 0.018 + 0.012 * t), true, -1.0, true)
 	if index >= 0:
 		if PlanetData.BODIES[index].get("emissive", false):   # Sun glow behind the sphere
 			for i in 4:

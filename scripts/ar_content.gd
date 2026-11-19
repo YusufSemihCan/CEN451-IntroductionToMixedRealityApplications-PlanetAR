@@ -50,6 +50,12 @@ func set_labels_visible(_on: bool) -> void:
 	pass
 
 
+## The name labels. They are drawn without a depth test (so a planet never hides its own name),
+## which also means real surfaces cannot hide them: main.gd hides the ones behind a real surface.
+func get_labels() -> Array[Label3D]:
+	return []
+
+
 ## How far above the surface (in content units, before user scaling) the content's origin sits,
 ## so nothing sinks into the table.
 func get_lift() -> float:

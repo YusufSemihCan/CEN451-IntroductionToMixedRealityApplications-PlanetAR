@@ -5,9 +5,12 @@ extends RefCounted
 ##   SURFACE   The ray hits a detected plane polygon (PocketAR raycast). The anchor is attached to
 ##             that plane, so ARCore keeps refining it.
 ##   EXTENDED  The ray misses every polygon but hits the infinite extension of a nearby detected
-##             horizontal plane. Shiny, glass and plain-coloured tables have few visual features, so
-##             ARCore usually detects only a small patch of them – this lets the user still place
-##             things on the rest of the same table.
+##             horizontal plane. Shiny, glass, dark and plain-coloured surfaces (glossy tiles, black
+##             desks) have few visual features, so ARCore usually detects only a small patch of
+##             them – this lets the user still place things on the rest of the same surface.
+##             The floor (the lowest surface, well below the phone) is flat across the whole room,
+##             so it is trusted much further than a table: one detected patch of a dark tiled floor
+##             (a rug, a lighter tile, a bit of grout) makes the whole floor usable.
 ##   AIR       Nothing usable is detected: float the object at a comfortable distance in front of the
 ##             camera. A free anchor (ARView.create_anchor) still keeps it fixed in the room.
 ##
@@ -19,6 +22,12 @@ enum Kind { NONE, SURFACE, EXTENDED, AIR }
 
 ## How far beyond a detected polygon the plane extension is trusted (metres).
 const MAX_EXTEND_M: float = 1.0
+## …and for the floor.
+const FLOOR_EXTEND_M: float = 5.0
+## A surface at least this far below the phone may be the floor (metres).
+const FLOOR_MIN_DROP_M: float = 0.7
+## Two planes within this height of each other are the same floor/surface level (metres).
+const SAME_LEVEL_M: float = 0.06
 ## Ignore surfaces further away than this (metres along the ray).
 const MAX_RANGE_M: float = 6.0
 
@@ -32,7 +41,8 @@ class Result:
 
 
 var ar: ARView
-## Tracked, unsubsumed, upward-facing planes with a polygon, copied from the last applied camera packet.
+## Unsubsumed, upward-facing planes with a polygon, copied from the last applied camera packet.
+## Includes planes whose tracking is only paused (out of view): the surface is still there.
 var planes: Array[Dictionary] = []
 var _generation: int = 0
 
@@ -57,7 +67,7 @@ func _on_packet(packet: ARFramePacket) -> void:
 	var list: Array[Dictionary] = []
 	if packet.tracking_valid and packet.session_generation == ar.session_generation:
 		for plane: Dictionary in packet.planes:
-			if plane.tracking_state != ARPlaneTracker.TRACKING or plane.subsumed_by != 0:
+			if plane.tracking_state == ARPlaneTracker.STOPPED or plane.subsumed_by != 0:
 				continue
 			if (plane.polygon as PackedVector2Array).size() < 3:
 				continue
@@ -107,6 +117,7 @@ func _extend(origin: Vector3, dir: Vector3) -> Variant:
 		return null
 	var best: Variant = null
 	var best_score: float = INF
+	var floor_y: float = floor_height()
 	for plane: Dictionary in planes:
 		var xf: Transform3D = plane.transform
 		var normal: Vector3 = xf.basis.y.normalized()
@@ -121,13 +132,29 @@ func _extend(origin: Vector3, dir: Vector3) -> Variant:
 		var p: Vector3 = origin + dir * t
 		var local: Vector3 = xf.affine_inverse() * p
 		var gap: float = _distance_to_polygon(Vector2(local.x, local.z), plane.polygon)
-		if gap > MAX_EXTEND_M:
+		var is_floor: bool = absf(xf.origin.y - floor_y) <= SAME_LEVEL_M
+		if gap > (FLOOR_EXTEND_M if is_floor else MAX_EXTEND_M):
 			continue
+		if is_floor:
+			gap = minf(gap, MAX_EXTEND_M)   # don't let a far floor patch lose to a nearby table extension
 		var score: float = gap + t * 0.1   # prefer the plane we are closest to "inside"
 		if score < best_score:
 			best_score = score
 			best = p
 	return best
+
+
+## Height (world Y) of the floor: the lowest upward surface well below the phone, or -INF if none.
+func floor_height() -> float:
+	var camera_y: float = ar.camera.global_position.y
+	var lowest: float = INF
+	for plane: Dictionary in planes:
+		var y: float = (plane.transform as Transform3D).origin.y
+		if y < lowest:
+			lowest = y
+	if lowest == INF or camera_y - lowest < FLOOR_MIN_DROP_M:
+		return -INF
+	return lowest
 
 
 static func _distance_to_polygon(p: Vector2, polygon: PackedVector2Array) -> float:

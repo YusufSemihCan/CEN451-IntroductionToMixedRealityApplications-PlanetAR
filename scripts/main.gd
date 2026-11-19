@@ -42,6 +42,15 @@ const SYSTEM_FACTS: Dictionary = {
 const SYSTEM_BLURB: String = "Tap any planet for its facts. Speed time up in Settings to watch Mercury lap Neptune."
 const SURFACE_TIPS: String = "Shiny, glass and plain white surfaces are hard to detect. Add light, move the phone slowly from side to side, or put a magazine or a patterned cloth on the table. If nothing is found you can still place objects in mid-air."
 
+## Shorter names for the card's fact tiles.
+const FACT_KEYS: Dictionary = {
+	"Distance from Sun": "From the Sun",
+	"Day (rotation)": "Day",
+	"Mean temperature": "Temperature",
+	"Surface temperature": "Surface",
+	"Sizes & distances": "Scale",
+}
+
 enum Sheet { NONE, CATALOG, SETTINGS }
 
 var ar: ARView
@@ -100,7 +109,9 @@ var retry_button: Button
 var bar_idle: Control
 var bar_placing: Control
 var pause_button: Button
+var speed_chip: Button
 var place_button: Button
+var placing_thumb_box: Control
 var catalog_panel: PanelContainer
 var settings_panel: PanelContainer
 var card_panel: PanelContainer
@@ -111,6 +122,10 @@ var facts_box: Control
 var facts_grid: GridContainer
 var facts_blurb: Label
 var facts_button: Button
+var prev_button: Button
+var next_button: Button
+var tips_label: Label
+var tips_button: Button
 var orbits_toggle: CheckButton
 var labels_toggle: CheckButton
 var surfaces_toggle: CheckButton
@@ -125,6 +140,8 @@ var _toast_until: int = 0
 var _rebuild_queued: bool = false
 var _forced_scale: float = 0.0
 var _facts_max_height: float = 300.0
+var _landscape: bool = false       # wide screen: sheets dock to the right so the scene stays visible
+var _pending_key: int = -2         # body shown in the placing bar's thumbnail
 
 var _demo: String = ""
 var _demo_view: int = 3
@@ -797,6 +814,7 @@ func _update_hint() -> void:
 	retry_button.visible = OS.get_name() == "Android" and state in [
 		PocketAR.NEEDS_INSTALL, PocketAR.PERMISSION_DENIED, PocketAR.FAILED]
 	hint_dot_style.bg_color = dot
+	hint_dot_style.shadow_color = Color(dot, 0.7)
 	if text == _hint_text:
 		return
 	_hint_text = text
@@ -883,6 +901,8 @@ func _build_ui() -> void:
 	speed_buttons.clear()
 	_hint_text = ""
 	_card_key = ""
+	_pending_key = -2
+	_landscape = view.x >= 700.0 * s and view.x > view.y * 1.25
 
 	ui = Control.new()
 	ui.name = "UI"
@@ -890,6 +910,7 @@ func _build_ui() -> void:
 	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ar.hud.add_child(ui)
 	ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_add_vignette()
 
 	var margin := MarginContainer.new()
 	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -915,15 +936,39 @@ func _build_ui() -> void:
 	column.add_child(spacer)
 
 	catalog_panel = _build_catalog(view)
-	column.add_child(_centered(catalog_panel))
-	settings_panel = _build_settings()
-	column.add_child(_centered(settings_panel))
+	column.add_child(_docked(catalog_panel))
+	settings_panel = _build_settings(view)
+	column.add_child(_docked(settings_panel))
 	card_panel = _build_card(view)
-	column.add_child(_centered(card_panel))
+	column.add_child(_docked(card_panel))
 	bar_idle = _build_idle_bar()
 	column.add_child(_centered(bar_idle))
 	bar_placing = _build_placing_bar()
 	column.add_child(_centered(bar_placing))
+
+
+## A faint deep-space tint at the top and bottom edges: frames the camera image and keeps the
+## hint and the bar readable over bright rooms, without darkening the middle of the view.
+func _add_vignette() -> void:
+	var gradient := Gradient.new()
+	gradient.offsets = PackedFloat32Array([0.0, 0.16, 0.8, 1.0])
+	gradient.colors = PackedColorArray([
+		Color(0.03, 0.02, 0.1, 0.42), Color(0.03, 0.02, 0.1, 0.0),
+		Color(0.04, 0.02, 0.12, 0.0), Color(0.04, 0.02, 0.12, 0.5)])
+	var texture := GradientTexture2D.new()
+	texture.gradient = gradient
+	texture.fill_from = Vector2(0, 0)
+	texture.fill_to = Vector2(0, 1)
+	texture.width = 4
+	texture.height = 256
+	var rect := TextureRect.new()
+	rect.name = "Vignette"
+	rect.texture = texture
+	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	rect.stretch_mode = TextureRect.STRETCH_SCALE
+	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ui.add_child(rect)
+	rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 
 func _centered(child: Control) -> CenterContainer:
@@ -933,6 +978,33 @@ func _centered(child: Control) -> CenterContainer:
 	# Hide the wrapper together with its child so it takes no space in the column.
 	child.visibility_changed.connect(func() -> void: center.visible = child.visible)
 	return center
+
+
+## Sheets sit centred above the bar in portrait, and dock to the right edge in landscape so the
+## object in the middle of the screen stays visible.
+func _docked(child: Control) -> Control:
+	if not _landscape:
+		return _centered(child)
+	var row := HBoxContainer.new()
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.alignment = BoxContainer.ALIGNMENT_END
+	row.add_child(child)
+	child.visibility_changed.connect(func() -> void: row.visible = child.visible)
+	return row
+
+
+## Grow [param scroll] with [param content], but scroll once it would exceed [param max_height].
+func _cap_height(scroll: ScrollContainer, content: Control, max_height: float) -> void:
+	var fit := func() -> void:
+		scroll.custom_minimum_size.y = minf(content.get_combined_minimum_size().y, max_height)
+	content.minimum_size_changed.connect(fit)
+	fit.call_deferred()
+
+
+func _section(title: String) -> Label:
+	var label := _label(title, "HeadingLabel")
+	label.add_theme_constant_override("line_spacing", 0)
+	return label
 
 
 func _block(control: Control) -> Control:
@@ -961,8 +1033,16 @@ func _label(text: String, variation: String = "") -> Label:
 	return label
 
 
-func _sheet_header(title: String, on_close: Callable) -> HBoxContainer:
-	var head := _hbox(8)
+func _sheet_header(title: String, on_close: Callable, icon_name: String = "") -> HBoxContainer:
+	var head := _hbox(10)
+	if icon_name != "":
+		var badge := TextureRect.new()
+		badge.texture = UiKit.icon(icon_name, 22 * s)
+		badge.modulate = UiKit.ACCENT
+		badge.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+		badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		head.add_child(badge)
 	var label := _label(title, "TitleLabel")
 	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -987,6 +1067,9 @@ func _build_hint() -> PanelContainer:
 	hint_dot_style = StyleBoxFlat.new()
 	hint_dot_style.set_corner_radius_all(int(4 * s) + 1)
 	hint_dot_style.bg_color = UiKit.GOOD
+	hint_dot_style.shadow_color = Color(UiKit.GOOD, 0.7)   # a little glowing star
+	hint_dot_style.shadow_size = int(5 * s)
+	hint_dot_style.anti_aliasing = true
 	dot.add_theme_stylebox_override("panel", hint_dot_style)
 	row.add_child(dot)
 	hint_label = _label("", "")
@@ -1018,11 +1101,21 @@ func _build_idle_bar() -> PanelContainer:
 		_refresh_ui())
 	row.add_child(settings)
 	var add := UiKit.button("Add", "plus", "PrimaryButton", s)
-	add.custom_minimum_size.x = 150 * s
+	add.custom_minimum_size.x = 140 * s
 	add.pressed.connect(func() -> void:
 		sheet = Sheet.CATALOG
 		_refresh_ui())
 	row.add_child(add)
+	# Time controls right on the bar: tap the chip to step through the speeds, or pause.
+	speed_chip = UiKit.button(SPEED_NAMES[speed_index], "", "ChipButton", s)
+	speed_chip.custom_minimum_size.x = 56 * s
+	speed_chip.tooltip_text = "Time speed (tap to change)"
+	speed_chip.pressed.connect(func() -> void:
+		_set_speed((speed_index + 1) % SPEEDS.size())
+		if paused:
+			_set_paused(false)
+		_toast("Time speed %s" % SPEED_NAMES[speed_index]))
+	row.add_child(speed_chip)
 	pause_button = UiKit.button("", "pause", "IconButton", s)
 	pause_button.tooltip_text = "Pause / play"
 	pause_button.pressed.connect(func() -> void: _set_paused(not paused))
@@ -1036,11 +1129,18 @@ func _build_placing_bar() -> PanelContainer:
 	_block(bar)
 	var row := _hbox(8)
 	bar.add_child(row)
-	var cancel := UiKit.button("Cancel", "close", "", s)
+	var cancel := UiKit.button("", "close", "IconButton", s)
+	cancel.tooltip_text = "Cancel"
 	cancel.pressed.connect(_cancel_place)
 	row.add_child(cancel)
+	# What is being placed, so it is clear what the tap will drop.
+	placing_thumb_box = CenterContainer.new()
+	placing_thumb_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	placing_thumb_box.custom_minimum_size = Vector2(44, 48) * s
+	row.add_child(placing_thumb_box)
 	place_button = UiKit.button("Place here", "check", "PrimaryButton", s)
-	place_button.custom_minimum_size.x = 170 * s
+	place_button.custom_minimum_size.x = 180 * s
+	place_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	place_button.pressed.connect(func() -> void: _confirm_place(ar.size * 0.5))
 	row.add_child(place_button)
 	return bar
@@ -1049,21 +1149,21 @@ func _build_placing_bar() -> PanelContainer:
 # --- catalog sheet
 func _build_catalog(view: Vector2) -> PanelContainer:
 	var panel := PanelContainer.new()
-	var width: float = _panel_width(640)
+	var width: float = _panel_width(560 if _landscape else 640)
 	panel.custom_minimum_size.x = width
 	_block(panel)
 	var box := _vbox(10)
 	panel.add_child(box)
 	box.add_child(_sheet_header("Add to your space", func() -> void:
 		sheet = Sheet.NONE
-		_refresh_ui()))
+		_refresh_ui(), "sparkle"))
 	var sub := _label("Pick one, then aim at a table or the floor.", "MutedLabel")
 	sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(sub)
 
 	var inner: float = width - 32.0 * s
 	var columns: int = clampi(int(inner / (98.0 * s)), 3, 6)
-	var tile_h: float = 100.0 * s
+	var tile_h: float = 112.0 * s
 	var gap: float = 8.0 * s
 	var choices: Array[int] = [VIEW_ALL]
 	for i in PlanetData.BODIES.size():
@@ -1071,7 +1171,10 @@ func _build_catalog(view: Vector2) -> PanelContainer:
 	var rows: int = ceili(float(choices.size()) / columns)
 	var scroll := ScrollContainer.new()
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	scroll.custom_minimum_size.y = minf(rows * tile_h + (rows - 1) * gap + 2.0, view.y * 0.6)
+	var cap: float = view.y - 230.0 * s
+	if not _landscape:
+		cap = minf(cap, view.y * 0.6)
+	scroll.custom_minimum_size.y = minf(rows * tile_h + (rows - 1) * gap + 2.0, maxf(tile_h, cap))
 	box.add_child(scroll)
 	var grid := GridContainer.new()
 	grid.columns = columns
@@ -1086,57 +1189,76 @@ func _build_catalog(view: Vector2) -> PanelContainer:
 		tile.custom_minimum_size = Vector2(0, tile_h)
 		tile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		tile.clip_contents = true
-		var content := _vbox(4)
+		var tint: Color = Color(0.6, 0.48, 1.0) if choice == VIEW_ALL else PlanetData.BODIES[choice].color
+		UiKit.tile_styles(tile, tint, s, 31 + choice * 17)
+		var content := _vbox(2)
 		content.alignment = BoxContainer.ALIGNMENT_CENTER
 		tile.add_child(content)
 		content.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		var thumb_center := CenterContainer.new()
 		thumb_center.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		thumb_center.add_child(PlanetThumb.new(choice, 54 * s))
+		thumb_center.add_child(PlanetThumb.new(choice, 62 * s, true))
 		content.add_child(thumb_center)
 		var name_label := _label(_view_name(choice), "SmallLabel")
 		name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		name_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		content.add_child(name_label)
+		var tag := _label(_catalog_tag(choice), "TinyLabel")
+		tag.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		tag.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		content.add_child(tag)
 		tile.pressed.connect(func() -> void: _begin_add(choice))
 		grid.add_child(tile)
 	return panel
 
 
+## One-line subtitle under a catalog tile: what it is, or how far from the Sun.
+func _catalog_tag(choice: int) -> String:
+	if choice == VIEW_ALL:
+		return "Sun + 8 planets"
+	var data: Dictionary = PlanetData.BODIES[choice]
+	if data.get("emissive", false):
+		return "Our star"
+	var distance: String = String(data.facts.get("Distance from Sun", ""))
+	var open: int = distance.find("(")
+	return distance.substr(open + 1, distance.find(")") - open - 1) if open >= 0 else "Planet"
+
+
 # --- settings sheet
-func _build_settings() -> PanelContainer:
+func _build_settings(view: Vector2) -> PanelContainer:
 	var panel := PanelContainer.new()
 	var width: float = _panel_width(440)
 	panel.custom_minimum_size.x = width
 	_block(panel)
-	var box := _vbox(6)
-	panel.add_child(box)
-	box.add_child(_sheet_header("Settings", func() -> void:
+	var outer := _vbox(8)
+	panel.add_child(outer)
+	outer.add_child(_sheet_header("Settings", func() -> void:
 		sheet = Sheet.NONE
-		_refresh_ui()))
+		_refresh_ui(), "sliders"))
+	# The body scrolls when the screen is short (e.g. a phone held sideways).
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	outer.add_child(scroll)
+	var box := _vbox(4)
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(box)
+	_cap_height(scroll, box, maxf(120.0 * s, view.y - 190.0 * s))
 
-	orbits_toggle = CheckButton.new()
-	orbits_toggle.text = "Orbits & axes"
-	orbits_toggle.toggled.connect(_set_orbits)
-	labels_toggle = CheckButton.new()
-	labels_toggle.text = "Name labels"
-	labels_toggle.toggled.connect(_set_labels)
-	occlusion_toggle = CheckButton.new()
-	occlusion_toggle.text = "Real surfaces hide planets"
-	occlusion_toggle.toggled.connect(func(on: bool) -> void: occluder.visible = on)
-	shadows_toggle = CheckButton.new()
-	shadows_toggle.text = "Shadows on real surfaces"
-	shadows_toggle.toggled.connect(_set_shadows)
-	surfaces_toggle = CheckButton.new()
-	surfaces_toggle.text = "Always show detected surfaces"
-	surfaces_toggle.toggled.connect(func(on: bool) -> void: always_show_surfaces = on)
-	for toggle: CheckButton in [orbits_toggle, labels_toggle, occlusion_toggle, shadows_toggle, surfaces_toggle]:
-		toggle.focus_mode = Control.FOCUS_NONE
-		toggle.custom_minimum_size.y = 44 * s
+	orbits_toggle = _toggle("Orbits & axes", "orbit", _set_orbits)
+	labels_toggle = _toggle("Name labels", "tag", _set_labels)
+	surfaces_toggle = _toggle("Always show detected surfaces", "grid", func(on: bool) -> void: always_show_surfaces = on)
+	occlusion_toggle = _toggle("Real surfaces hide planets", "layers", func(on: bool) -> void: occluder.visible = on)
+	shadows_toggle = _toggle("Shadows on real surfaces", "shadow", _set_shadows)
+	box.add_child(_section("VIEW"))
+	for toggle: CheckButton in [orbits_toggle, labels_toggle, surfaces_toggle]:
+		box.add_child(toggle)
+	box.add_child(HSeparator.new())
+	box.add_child(_section("REALISM"))
+	for toggle: CheckButton in [occlusion_toggle, shadows_toggle]:
 		box.add_child(toggle)
 
 	box.add_child(HSeparator.new())
-	box.add_child(_label("TIME SPEED", "HeadingLabel"))
+	box.add_child(_section("TIME SPEED"))
 	var speeds := _hbox(6)
 	var group := ButtonGroup.new()
 	for i in SPEEDS.size():
@@ -1154,11 +1276,20 @@ func _build_settings() -> PanelContainer:
 	box.add_child(speeds)
 
 	box.add_child(HSeparator.new())
-	box.add_child(_label("SURFACE TROUBLE?", "HeadingLabel"))
-	var tips := _label(SURFACE_TIPS, "MutedLabel")
-	tips.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	tips.custom_minimum_size.x = width - 40.0 * s
-	box.add_child(tips)
+	# Surface tips: folded away until needed.
+	tips_button = UiKit.button("Trouble finding surfaces?", "help", "RowButton", s)
+	tips_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	tips_button.custom_minimum_size.y = 44 * s
+	tips_button.toggle_mode = true
+	box.add_child(tips_button)
+	tips_label = _label(SURFACE_TIPS, "MutedLabel")
+	tips_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	tips_label.custom_minimum_size.x = width - 48.0 * s
+	tips_label.visible = false
+	box.add_child(tips_label)
+	tips_button.toggled.connect(func(on: bool) -> void:
+		tips_label.visible = on
+		tips_button.icon = UiKit.icon("chevron_up" if on else "help", 22 * s))
 
 	var actions := _hbox(8)
 	var rescan := UiKit.button("Rescan room", "refresh", "", s)
@@ -1177,10 +1308,20 @@ func _build_settings() -> PanelContainer:
 	actions.add_child(clear)
 	var actions_margin := MarginContainer.new()
 	actions_margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	actions_margin.add_theme_constant_override("margin_top", int(8 * s))
+	actions_margin.add_theme_constant_override("margin_top", int(6 * s))
 	actions_margin.add_child(actions)
-	box.add_child(actions_margin)
+	outer.add_child(actions_margin)   # always visible, below the scrolling part
 	return panel
+
+
+func _toggle(text: String, icon_name: String, on_toggled: Callable) -> CheckButton:
+	var toggle := CheckButton.new()
+	toggle.text = text
+	toggle.icon = UiKit.icon(icon_name, 20 * s)
+	toggle.focus_mode = Control.FOCUS_NONE
+	toggle.custom_minimum_size.y = 44 * s
+	toggle.toggled.connect(on_toggled)
+	return toggle
 
 
 # --- selection card
@@ -1192,11 +1333,11 @@ func _build_card(view: Vector2) -> PanelContainer:
 	var box := _vbox(10)
 	panel.add_child(box)
 
-	var head := _hbox(12)
+	var head := _hbox(10)
 	box.add_child(head)
 	card_thumb_box = CenterContainer.new()
 	card_thumb_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	card_thumb_box.custom_minimum_size = Vector2(46, 46) * s
+	card_thumb_box.custom_minimum_size = Vector2(56, 56) * s
 	head.add_child(card_thumb_box)
 	var titles := _vbox(0)
 	titles.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1208,6 +1349,17 @@ func _build_card(view: Vector2) -> PanelContainer:
 	card_subtitle = _label("", "MutedLabel")
 	card_subtitle.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	titles.add_child(card_subtitle)
+	# Inside a Solar System: step to the previous / next body without hunting for it on screen.
+	prev_button = UiKit.button("", "chevron_left", "GhostButton", s)
+	prev_button.tooltip_text = "Previous body"
+	prev_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	prev_button.pressed.connect(func() -> void: _step_body(-1))
+	head.add_child(prev_button)
+	next_button = UiKit.button("", "chevron_right", "GhostButton", s)
+	next_button.tooltip_text = "Next body"
+	next_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	next_button.pressed.connect(func() -> void: _step_body(1))
+	head.add_child(next_button)
 	var close := UiKit.button("", "close", "GhostButton", s)
 	close.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	close.pressed.connect(func() -> void: _select(null))
@@ -1216,54 +1368,66 @@ func _build_card(view: Vector2) -> PanelContainer:
 	# Facts (collapsible; scrolls if the screen is short)
 	var scroll := ScrollContainer.new()
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_facts_max_height = minf(320.0 * s, view.y * 0.4)
+	_facts_max_height = maxf(90.0 * s, minf(view.y * (0.62 if _landscape else 0.42), view.y - 280.0 * s))
 	facts_box = scroll
 	box.add_child(scroll)
 	var facts := _vbox(10)
 	facts.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.add_child(facts)
-	# Grow with the content, scroll only beyond the cap.
-	facts.minimum_size_changed.connect(func() -> void:
-		scroll.custom_minimum_size.y = minf(facts.get_combined_minimum_size().y, _facts_max_height))
+	_cap_height(scroll, facts, _facts_max_height)
 	facts_grid = GridContainer.new()
-	facts_grid.columns = 2
-	facts_grid.add_theme_constant_override("h_separation", int(14 * s))
+	var inner: float = width - 32.0 * s
+	facts_grid.columns = 3 if inner >= 400.0 * s else 2
+	facts_grid.add_theme_constant_override("h_separation", int(6 * s))
 	facts_grid.add_theme_constant_override("v_separation", int(6 * s))
 	facts.add_child(facts_grid)
 	facts_blurb = _label("", "")
 	facts_blurb.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	facts_blurb.add_theme_color_override("font_color", Color(0.84, 0.88, 0.95))
+	facts_blurb.add_theme_color_override("font_color", Color(0.86, 0.86, 0.98))
 	facts_blurb.add_theme_font_size_override("font_size", int(15 * s))
 	facts_blurb.custom_minimum_size.x = width - 48.0 * s
 	facts.add_child(facts_blurb)
 
-	var actions := _hbox(8)
+	# Actions: icon above a short caption, so nothing gets cut off on narrow phones.
+	var actions := _hbox(6)
 	box.add_child(actions)
-	facts_button = UiKit.button("Facts", "info", "", s)
-	facts_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	facts_button.pressed.connect(func() -> void:
-		facts_open = not facts_open
+	facts_button = UiKit.tool_button("Facts", "info", "ToolToggleButton", s)
+	facts_button.toggle_mode = true
+	facts_button.toggled.connect(func(on: bool) -> void:
+		facts_open = on
 		_refresh_ui())
 	actions.add_child(facts_button)
-	var move := UiKit.button("Move", "move", "", s)
-	move.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var move := UiKit.tool_button("Move", "move", "ToolButton", s)
 	move.pressed.connect(func() -> void: _begin_move(selected))
 	actions.add_child(move)
-	var copy := UiKit.button("Copy", "copy", "", s)
+	var copy := UiKit.tool_button("Copy", "copy", "ToolButton", s)
 	copy.tooltip_text = "Place another one"
-	copy.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	copy.pressed.connect(func() -> void:
 		if selected != null:
 			_begin_add(selected.view_index, selected))
 	actions.add_child(copy)
-	var delete := UiKit.button("Delete", "trash", "DangerButton", s)
-	delete.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var reset := UiKit.tool_button("Reset", "reset", "ToolButton", s)
+	reset.tooltip_text = "Back to the original size and rotation"
+	reset.pressed.connect(func() -> void:
+		if selected != null:
+			selected.scale = Placement.DEFAULT_SCALE
+			selected.yaw = 0.0
+			selected.apply_transform()
+			_toast("Size and rotation reset."))
+	actions.add_child(reset)
+	var delete := UiKit.tool_button("Delete", "trash", "ToolDangerButton", s)
 	delete.pressed.connect(func() -> void: _delete(selected))
 	actions.add_child(delete)
-	# Four buttons share the card: on narrow phones trim the labels instead of widening the card.
-	for button: Button in [facts_button, move, copy, delete]:
-		button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	return panel
+
+
+## Show the previous / next body of the selected Solar System in the card. The cycle includes the
+## system overview (body -1) between Neptune and the Sun.
+func _step_body(step: int) -> void:
+	if selected == null or selected.view_index != VIEW_ALL:
+		return
+	var count: int = PlanetData.BODIES.size() + 1
+	_select(selected, posmod(focus_body + 1 + step, count) - 1, facts_open)
 
 
 func _refresh_ui() -> void:
@@ -1276,6 +1440,15 @@ func _refresh_ui() -> void:
 	bar_idle.visible = not placing and sheet == Sheet.NONE and selected == null
 	bar_placing.visible = placing
 	pause_button.icon = UiKit.icon("play" if paused else "pause", 22 * s)
+	speed_chip.text = SPEED_NAMES[speed_index]
+	speed_chip.modulate.a = 0.45 if paused else 1.0
+	if placing:
+		place_button.text = "Place %s" % pending.display_name()
+		if _pending_key != pending.view_index:
+			_pending_key = pending.view_index
+			for child: Node in placing_thumb_box.get_children():
+				child.queue_free()
+			placing_thumb_box.add_child(PlanetThumb.new(pending.view_index, 44 * s, true))
 	orbits_toggle.set_pressed_no_signal(show_orbits)
 	labels_toggle.set_pressed_no_signal(show_labels)
 	occlusion_toggle.set_pressed_no_signal(occluder.visible)
@@ -1296,7 +1469,7 @@ func _fill_card() -> void:
 		_card_key = key
 		for child: Node in card_thumb_box.get_children():
 			child.queue_free()
-		card_thumb_box.add_child(PlanetThumb.new(body, 44 * s))
+		card_thumb_box.add_child(PlanetThumb.new(body, 56 * s, true))
 		var facts: Dictionary
 		if body < 0:
 			card_title.text = "Solar System"
@@ -1315,15 +1488,30 @@ func _fill_card() -> void:
 			facts_blurb.text = data.blurb
 		for child: Node in facts_grid.get_children():
 			child.queue_free()
+		# Each fact is a small tile: an uppercase key over its value.
+		var columns: int = facts_grid.columns
+		var tile_w: float = (card_panel.custom_minimum_size.x - 32.0 * s - (columns - 1) * 6.0 * s) / columns - 22.0 * s
 		for k: String in facts:
-			facts_grid.add_child(_label(k, "MutedLabel"))
-			var value_label := _label(String(facts[k]), "")
-			value_label.add_theme_font_size_override("font_size", int(15 * s))
+			var tile := PanelContainer.new()
+			tile.theme_type_variation = "FactPanel"
+			tile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			tile.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			var cell := _vbox(1)
+			tile.add_child(cell)
+			var key_label := _label(String(FACT_KEYS.get(k, k)).to_upper(), "FactKeyLabel")
+			key_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			key_label.custom_minimum_size.x = tile_w
+			cell.add_child(key_label)
+			var value_label := _label(String(facts[k]), "FactValueLabel")
 			value_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			value_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			facts_grid.add_child(value_label)
+			value_label.custom_minimum_size.x = tile_w
+			cell.add_child(value_label)
+			facts_grid.add_child(tile)
+	var in_system: bool = p.view_index == VIEW_ALL
+	prev_button.visible = in_system
+	next_button.visible = in_system
 	facts_box.visible = facts_open
-	facts_button.text = "Hide facts" if facts_open else "Facts"
+	facts_button.set_pressed_no_signal(facts_open)
 	facts_button.icon = UiKit.icon("chevron_down" if facts_open else "info", 22 * s)
 
 
