@@ -58,7 +58,7 @@ func _ready() -> void:
 	_body = MeshInstance3D.new()
 	_body.name = _data.name
 	_body.mesh = SolarSystem.make_sphere(r, 96)
-	_body.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mark_shadow_caster(_body)
 	if _data.has("night_texture"):
 		_body.material_override = _earth_material()
 	else:
@@ -105,9 +105,20 @@ func _process(delta: float) -> void:
 		_moon_pivot.rotate_y(TAU / (PlanetData.MOON.period_days * DAY_SECONDS) * dt)
 
 
-func pick(origin: Vector3, direction: Vector3) -> int:
-	var world_radius: float = SIZE * 1.1 * global_transform.basis.get_scale().x
-	return body_index if ray_sphere(origin, direction, _body.global_position, world_radius) >= 0.0 else -1
+func pick_targets() -> Array[Dictionary]:
+	var world_scale: float = global_transform.basis.get_scale().x
+	var reach: float = SIZE * (2.0 if _data.has("rings") else 1.15)   # Saturn: the rings count too
+	var targets: Array[Dictionary] = [
+		{"index": body_index, "centre": _body.global_position, "radius": reach * world_scale}]
+	return targets
+
+
+func get_footprint() -> float:
+	if _data.get("moon", false):
+		return SIZE * (3.2 + 0.273) + 0.02
+	if _data.has("rings"):
+		return SIZE * 2.3 + 0.02
+	return SIZE * 1.15
 
 
 func set_orbits_visible(on: bool) -> void:
@@ -189,6 +200,7 @@ func _add_moon(r: float) -> void:
 	mat.roughness = 1.0
 	moon.material_override = mat
 	moon.position = Vector3(orbit_r, 0.0, 0.0)
+	mark_shadow_caster(moon)
 	_moon_pivot.add_child(moon)
 
 	var points := PackedVector3Array()

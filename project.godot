@@ -30,6 +30,10 @@ project/assembly_name="CEN451-IntroductionToMixedRealityApplications"
 
 enabled=PackedStringArray("res://addons/pocketar/plugin.cfg")
 
+[input_devices]
+
+pointing/emulate_touch_from_mouse=true
+
 [physics]
 
 3d/physics_engine="Jolt Physics"

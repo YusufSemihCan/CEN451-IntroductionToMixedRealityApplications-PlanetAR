@@ -67,7 +67,7 @@ func _build() -> void:
 		body.name = data.name
 		body.mesh = make_sphere(radius, 48 if radius > 0.03 else 32)
 		body.material_override = make_body_material(data)
-		body.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mark_shadow_caster(body)
 		tilt.add_child(body)
 		_bodies.append(body)
 
@@ -117,20 +117,21 @@ func _process(delta: float) -> void:
 
 # ---------------------------------------------------------------- picking
 
-## Ray–sphere test against every body. Returns the nearest hit index or -1.
-## origin/direction are in world space (from ARView.screen_to_ray). Pick radii are inflated so
-## small planets are still easy to tap with a finger.
-func pick(origin: Vector3, direction: Vector3) -> int:
-	var best: int = -1
-	var best_t: float = INF
+## Every body is a target. Pick radii are inflated so small planets are still easy to tap.
+func pick_targets() -> Array[Dictionary]:
+	var targets: Array[Dictionary] = []
 	var world_scale: float = global_transform.basis.get_scale().x
 	for i in _bodies.size():
 		var r: float = maxf(PlanetData.BODIES[i].radius_m * 1.6, 0.03) * world_scale
-		var t: float = ray_sphere(origin, direction, _bodies[i].global_position, r)
-		if t >= 0.0 and t < best_t:
-			best_t = t
-			best = i
-	return best
+		targets.append({"index": i, "centre": _bodies[i].global_position, "radius": r})
+	return targets
+
+
+func get_footprint() -> float:
+	var r: float = 0.0
+	for data: Dictionary in PlanetData.BODIES:
+		r = maxf(r, float(data.orbit_m) + float(data.radius_m))
+	return r + 0.03
 
 
 func select(index: int) -> void:
@@ -170,6 +171,7 @@ func _set_highlight(index: int, on: bool) -> void:
 		mesh.name = "Selection"
 		mesh.mesh = torus
 		mesh.material_override = mat
+		mesh.layers = render_layer
 		holder.add_child(mesh)
 		var tween := mesh.create_tween().set_loops()
 		tween.tween_property(mesh, "scale", Vector3.ONE * 1.12, 0.6).set_trans(Tween.TRANS_SINE)
@@ -246,6 +248,7 @@ func _make_moon(holder: Node3D) -> void:
 	mat.roughness = 1.0
 	moon.material_override = mat
 	moon.position = Vector3(PlanetData.MOON.orbit_m, 0.0, 0.0)
+	mark_shadow_caster(moon)
 	_moon_pivot.add_child(moon)
 
 
@@ -278,7 +281,7 @@ static func make_rings(parent: Node3D, planet_radius: float, texture_path: Strin
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.albedo_color = Color(0.95, 0.9, 0.8, 0.95)
 	mesh.material_override = mat
-	mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	ARContent.mark_shadow_caster(mesh)
 	parent.add_child(mesh)
 	return mesh
 
