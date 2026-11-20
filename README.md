@@ -21,7 +21,7 @@ Ayrıca ne kadar denesem de oklüzyonu godot'ta yapmayı beceremedim o yüzden �
 - Pick from a catalog with animated thumbnails: the Sun, all 8 planets, or the full Solar System
 - A live preview follows a reticle in the middle of the screen. Tap **Place here**, or tap the exact spot you want
 - The reticle's colour shows how good the spot is: cyan = detected surface, amber = estimated surface, white = mid-air
-- Works on most shiny, glass, dark or plain surfaces.
+- Works on most (In my house) shiny, glass, dark or plain surfaces.
 - Dark or glossy floors (for example dark ceramic tiles): once any patch of the floor is detected, the whole floor is usable (up to 5 m from that patch)
 - Surfaces stay usable while they are out of view (paused tracking)
 - While placing, **− Size +** above the bar sets the size before dropping the object
