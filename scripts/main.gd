@@ -9,8 +9,9 @@ extends Control
 ##
 ## Surfaces:  SurfaceLocator falls back from a detected plane → the extension of a partly detected plane
 ##            (shiny / plain tables) → mid-air, so placing never silently fails. Detected walls and
-##            tables also hide planets behind them (PlaneOccluder), and so does the user's hand
-##            (HandOccluder, found by skin colour in the camera image; calibrated in Settings).
+##            tables also hide planets behind them (PlaneOccluder). Everything else that is real –
+##            furniture, people, the user's hand – hides them too (RealOccluder): from ARCore's per-pixel
+##            depth map where the device has one, sharpened by ML people segmentation (PeopleSegmenter).
 ## Collisions: objects are solid cylinders (Placement.would_overlap). Previews and dragged objects
 ##            slide around the others, resizing stops at a neighbour, and placing needs free room.
 ## Gestures:  tap object = select + facts · tap the same spot again = next object under the finger
@@ -55,8 +56,6 @@ const SIZE_STEP: float = 1.15
 const COLLISION_GAP: float = 0.01
 ## Rounds of pushing an object out of its neighbours (pushing it out of one may push it into another).
 const COLLISION_ROUNDS: int = 6
-## Hand calibration: seconds the user has to hold their hand inside the circle.
-const CALIBRATION_MS: int = 3000
 
 ## Shorter names for the card's fact tiles.
 const FACT_KEYS: Dictionary = {
@@ -73,7 +72,7 @@ var ar: ARView
 var locator: SurfaceLocator
 var overlay: SurfaceOverlay
 var occluder: PlaneOccluder        # detected surfaces hide planets behind them
-var hand: HandOccluder             # the user's hand in front of the camera hides planets too
+var real_occluder: RealOccluder    # real objects and people (depth map + segmentation) hide planets too
 var shadow_light: DirectionalLight3D   # casts the planets' shadows onto real surfaces
 var reticle: Reticle
 
@@ -97,10 +96,6 @@ var show_labels: bool = true
 var always_show_surfaces: bool = false
 var show_shadows: bool = true
 var ui_scale_index: int = 1        # index into UI_SCALES, saved in SETTINGS_PATH
-var _hand_skin: Vector2 = HandOccluder.DEFAULT_SKIN   # skin chroma (Cb, Cr), saved in SETTINGS_PATH
-var _hand_calibrated: bool = false
-var _calibrating: bool = false     # the user is holding their hand inside the calibration circle
-var _calibrate_at: int = 0         # ticks (ms) when the hand colour is sampled
 
 # --- touch
 var _touches: Dictionary = {}      # finger index -> view-local position
@@ -154,10 +149,8 @@ var labels_toggle: CheckButton
 var surfaces_toggle: CheckButton
 var occlusion_toggle: CheckButton
 var shadows_toggle: CheckButton
-var hand_toggle: CheckButton
-var calibrate_button: Button
-var calibrate_reset: Button
-var calibration_guide: Control     # circle the hand is held in while calibrating
+var real_toggle: CheckButton
+var real_status: Label             # Settings: which real-world occlusion sources this phone has
 var speed_buttons: Array[Button] = []
 var ui_scale_buttons: Array[Button] = []
 var size_slider: HSlider           # card: size of the selected object (log scale)
@@ -249,12 +242,13 @@ func _start_ar() -> void:
 	occluder.name = "Occlusion"
 	occluder.ar_view = ar
 	ar.scene_root.add_child(occluder)
-	# The user's hand (found in the camera image by its skin colour) is drawn over the planets.
-	hand = HandOccluder.new()
-	hand.name = "HandOcclusion"
-	hand.ar_view = ar
-	ar.scene_root.add_child(hand)
-	hand.set_skin(_hand_skin, _hand_calibrated)
+	# Real objects and people in front of a planet hide it: ARCore depth map + people segmentation.
+	real_occluder = RealOccluder.new()
+	real_occluder.name = "RealOcclusion"
+	real_occluder.ar_view = ar
+	# Optional (Settings), off by default: surface occlusion (PlaneOccluder) is the default one.
+	real_occluder.visible = false
+	ar.scene_root.add_child(real_occluder)
 	_add_shadow_light()
 	reticle = Reticle.new()
 	reticle.name = "Reticle"
@@ -305,21 +299,18 @@ func _process(delta: float) -> void:
 		reticle.visible = false
 	overlay.visible = pending != null or always_show_surfaces
 	_update_label_occlusion()
-	if _calibrating:
-		calibration_guide.queue_redraw()   # the progress arc fills up
-		if _calibrate_at > 0 and Time.get_ticks_msec() >= _calibrate_at:
-			_calibrate_at = 0
-			_finish_calibration()
 	_update_hint()
 
 
-## Name labels skip the depth test (a planet must not hide its own name), so real surfaces can't
-## hide them either: hide each label whose position is behind a detected wall or table.
+## Name labels skip the depth test (a planet must not hide its own name), so real things can't
+## hide them either: hide each label whose position is behind a detected wall or table, or behind
+## a real object / person in front of it.
 func _update_label_occlusion() -> void:
 	var eye: Vector3 = ar.camera.global_position
 	for p: Placement in _all_objects():
 		for label: Label3D in p.content.get_labels():
-			label.visible = show_labels and not occluder.blocks(eye, label.global_position)
+			var at: Vector3 = label.global_position
+			label.visible = show_labels and not occluder.blocks(eye, at) and not real_occluder.blocks(at)
 
 
 # ================================================================ objects
@@ -427,7 +418,6 @@ func _confirm_place(point: Vector2) -> void:
 	p.rig.visible = true
 	if pending_is_new:
 		placements.append(p)
-	_learn_background(p)
 	match result.kind:
 		SurfaceLocator.Kind.EXTENDED:
 			_toast("Placed on the estimated surface.")
@@ -454,7 +444,6 @@ func _delete(p: Placement) -> void:
 	if selected == p:
 		_select(null)
 	placements.erase(p)
-	hand.forget_background(p.get_instance_id())
 	p.destroy(ar)
 	_toast("Removed %s." % p.display_name())
 	_refresh_ui()
@@ -470,7 +459,6 @@ func _clear_all() -> void:
 	for p: Placement in placements:
 		p.destroy(ar)
 	placements.clear()
-	hand.clear_backgrounds()
 	_refresh_ui()
 
 
@@ -818,7 +806,6 @@ func _end_drag() -> void:
 			if result.kind == SurfaceLocator.Kind.SURFACE and result.pose.origin.distance_to(pose.origin) < 0.03:
 				hit = result.hit   # dropped on a detected surface: attach the anchor to it
 		p.anchor_to(ar, pose, hit)
-		_learn_background(p)
 	_dragging = false
 	_drag_target = null
 
@@ -933,83 +920,15 @@ func _load_settings() -> void:
 	var config := ConfigFile.new()
 	if config.load(SETTINGS_PATH) == OK:
 		ui_scale_index = clampi(int(config.get_value("ui", "scale_index", ui_scale_index)), 0, UI_SCALES.size() - 1)
-		_hand_calibrated = bool(config.get_value("hand", "calibrated", false))
-		var skin: Variant = config.get_value("hand", "skin", HandOccluder.DEFAULT_SKIN)
-		_hand_skin = skin if skin is Vector2 else HandOccluder.DEFAULT_SKIN
 
 
 func _save_settings() -> void:
 	var config := ConfigFile.new()
 	config.load(SETTINGS_PATH)   # keep any other keys
 	config.set_value("ui", "scale_index", ui_scale_index)
-	config.set_value("hand", "calibrated", _hand_calibrated)
-	config.set_value("hand", "skin", _hand_skin)
+	if config.has_section("hand"):
+		config.erase_section("hand")   # left over from the old skin-colour hand calibration
 	config.save(SETTINGS_PATH)
-
-
-# ================================================================ hand occlusion
-
-## Show the calibration circle; in CALIBRATION_MS the hand colour inside it is sampled.
-func _begin_calibration() -> void:
-	sheet = Sheet.NONE
-	hand.visible = true
-	_calibrating = true
-	_calibrate_at = Time.get_ticks_msec() + CALIBRATION_MS
-	_refresh_ui()
-
-
-func _finish_calibration() -> void:
-	var error: String = await hand.calibrate(ar.size * 0.5, _calibration_radius())
-	_calibrating = false
-	if error.is_empty():
-		_hand_skin = hand.skin_center
-		_hand_calibrated = true
-		_save_settings()
-		_toast("Calibrated. Wave your hand in front of a planet to try it.")
-	else:
-		_toast(error)
-	_refresh_ui()
-
-
-func _reset_calibration() -> void:
-	_hand_skin = HandOccluder.DEFAULT_SKIN
-	_hand_calibrated = false
-	hand.set_skin(_hand_skin, false)
-	_save_settings()
-	_toast("Hand occlusion uses a typical skin colour again.")
-	_refresh_ui()
-
-
-## Radius (view pixels) of the circle the hand is held in while calibrating.
-func _calibration_radius() -> float:
-	return minf(ar.size.x, ar.size.y) * 0.13
-
-
-## Remember the colour of the real scene behind [param p] (e.g. a wooden table), so HandOccluder
-## never mistakes it for a hand and makes the object vanish. Sampled right after placing or
-## dropping it, when the user's hand is on the screen rather than in front of the camera.
-func _learn_background(p: Placement) -> void:
-	var centre: Vector3 = p.world_pose().origin + Vector3.UP * p.lift_world()
-	var screen: Vector2 = ar.world_to_screen(centre)
-	if screen == Vector2.INF or not Rect2(Vector2.ZERO, ar.size).has_point(screen):
-		return
-	var radius: float = 30.0 * s
-	var edge: Vector2 = ar.world_to_screen(centre + ar.camera.global_basis.x * p.collision_radius() * 0.5)
-	if edge != Vector2.INF:
-		radius = clampf(screen.distance_to(edge), 10.0 * s, 70.0 * s)
-	hand.learn_background(p.get_instance_id(), screen, radius)
-
-
-## The ring the hand is held in while calibrating, with an arc that fills up during the countdown.
-func _draw_calibration_guide() -> void:
-	var g: Control = calibration_guide
-	var centre: Vector2 = g.size * 0.5
-	var radius: float = _calibration_radius()
-	var left: float = clampf(float(_calibrate_at - Time.get_ticks_msec()) / CALIBRATION_MS, 0.0, 1.0)
-	g.draw_circle(centre, radius, Color(UiKit.ACCENT, 0.12))
-	g.draw_arc(centre, radius, 0.0, TAU, 96, Color(1, 1, 1, 0.55), 2.0 * s, true)
-	if _calibrate_at > 0:
-		g.draw_arc(centre, radius + 6.0 * s, -PI * 0.5, -PI * 0.5 + TAU * (1.0 - left), 96, UiKit.ACCENT, 4.0 * s, true)
 
 
 func _all_objects() -> Array[Placement]:
@@ -1039,11 +958,7 @@ func _update_hint() -> void:
 	var text: String
 	var dot: Color = UiKit.GOOD
 	var state: int = ar.session_state
-	if _calibrating:
-		var seconds: int = ceili(maxf(0.0, _calibrate_at - Time.get_ticks_msec()) / 1000.0)
-		text = "Hold your open hand in the circle so your skin fills it… %d" % seconds
-		dot = UiKit.WARN
-	elif Time.get_ticks_msec() < _toast_until:
+	if Time.get_ticks_msec() < _toast_until:
 		text = _toast_text
 	else:
 		match state:
@@ -1189,12 +1104,6 @@ func _build_ui() -> void:
 	ar.hud.add_child(ui)
 	ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_add_vignette()
-	calibration_guide = Control.new()
-	calibration_guide.name = "CalibrationGuide"
-	calibration_guide.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	calibration_guide.draw.connect(_draw_calibration_guide)
-	ui.add_child(calibration_guide)
-	calibration_guide.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	var margin := MarginContainer.new()
 	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1602,30 +1511,22 @@ func _build_settings(view: Vector2) -> PanelContainer:
 	surfaces_toggle = _toggle("Always show detected surfaces", "grid", func(on: bool) -> void: always_show_surfaces = on)
 	occlusion_toggle = _toggle("Real surfaces hide planets", "layers", func(on: bool) -> void: occluder.visible = on)
 	shadows_toggle = _toggle("Shadows on real surfaces", "shadow", _set_shadows)
-	hand_toggle = _toggle("Your hand hides planets", "hand", func(on: bool) -> void: hand.visible = on)
+	real_toggle = _toggle("People & objects hide planets", "hand", func(on: bool) -> void:
+		real_occluder.visible = on
+		_refresh_ui())
 	box.add_child(_section("VIEW"))
 	for toggle: CheckButton in [orbits_toggle, labels_toggle, surfaces_toggle]:
 		box.add_child(toggle)
 	box.add_child(HSeparator.new())
 	box.add_child(_section("REALISM"))
-	for toggle: CheckButton in [occlusion_toggle, shadows_toggle, hand_toggle]:
+	for toggle: CheckButton in [occlusion_toggle, shadows_toggle, real_toggle]:
 		box.add_child(toggle)
-	# Hand occlusion finds the hand by its colour: calibrating to the user's skin and light makes it
-	# much more reliable. ↺ goes back to the built-in typical skin colour.
-	var calibrate_row := _hbox(6)
-	calibrate_button = UiKit.button("Calibrate to my hand", "hand", "RowButton", s)
-	calibrate_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	calibrate_button.custom_minimum_size.y = 44 * s
-	calibrate_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	calibrate_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	calibrate_button.pressed.connect(_begin_calibration)
-	calibrate_row.add_child(calibrate_button)
-	calibrate_reset = UiKit.button("", "reset", "GhostButton", s)
-	calibrate_reset.tooltip_text = "Use a typical skin colour"
-	calibrate_reset.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	calibrate_reset.pressed.connect(_reset_calibration)
-	calibrate_row.add_child(calibrate_reset)
-	box.add_child(calibrate_row)
+	# What this phone can do: ARCore depth (all real objects) and/or people segmentation.
+	real_status = Label.new()
+	real_status.add_theme_font_size_override("font_size", int(12 * s))
+	real_status.add_theme_color_override("font_color", UiKit.MUTED)
+	real_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(real_status)
 
 	box.add_child(HSeparator.new())
 	box.add_child(_section("TIME SPEED"))
@@ -1848,10 +1749,8 @@ func _refresh_ui() -> void:
 	orbits_toggle.set_pressed_no_signal(show_orbits)
 	labels_toggle.set_pressed_no_signal(show_labels)
 	occlusion_toggle.set_pressed_no_signal(occluder.visible)
-	hand_toggle.set_pressed_no_signal(hand.visible)
-	calibrate_button.text = "Recalibrate my hand" if _hand_calibrated else "Calibrate to my hand"
-	calibrate_reset.visible = _hand_calibrated
-	calibration_guide.visible = _calibrating
+	real_toggle.set_pressed_no_signal(real_occluder.visible)
+	real_status.text = real_occluder.describe_sources()
 	shadows_toggle.set_pressed_no_signal(show_shadows)
 	surfaces_toggle.set_pressed_no_signal(always_show_surfaces)
 	for i in speed_buttons.size():
@@ -1937,7 +1836,41 @@ func _desk_point(world: Vector3) -> Vector2:
 	return ar.size * 0.5 if point == Vector2.INF else point
 
 
-## --demo=catalog|settings|placing|place|info|multi|collide|calibrate|hand|hand_off  (+ --view=Earth, --shot=path.png to save and quit)
+## Demo depth map (view space): [param near] metres left of view x [param split], unknown in the
+## middle, [param far] metres from 1.5 × split on (a real object behind the planet).
+func _demo_depth(split: float, near: float, far: float) -> Image:
+	var image := Image.create_empty(96, 54, false, Image.FORMAT_RF)
+	for y in image.get_height():
+		for x in image.get_width():
+			var u: float = (x + 0.5) / image.get_width()
+			var d: float = near if u < split else (far if u > minf(split * 1.5, 0.98) else 1000.0)
+			image.set_pixel(x, y, Color(d, 0, 0))
+	return image
+
+
+## Demo person mask (view space): a rough open hand – palm and four fingers – reaching up over
+## view point [param at].
+func _demo_hand_mask(at: Vector2) -> Image:
+	var size := Vector2i(144, 256) if ar.size.y > ar.size.x else Vector2i(256, 144)
+	var image := Image.create_empty(size.x, size.y, false, Image.FORMAT_R8)
+	var aspect: float = ar.size.x / ar.size.y
+	var palm: Vector2 = at + Vector2(-0.02, 0.12)
+	for y in size.y:
+		for x in size.x:
+			var uv := Vector2((x + 0.5) / size.x, (y + 0.5) / size.y)
+			var p: Vector2 = (uv - palm) * Vector2(aspect, 1.0)
+			var inside: bool = (p / Vector2(0.09, 0.11)).length() < 1.0 or (uv.y > palm.y and absf(p.x) < 0.07)   # palm + wrist
+			for i in 4:   # fingers
+				var base: Vector2 = Vector2(-0.06 + i * 0.04, -0.07)
+				var tip: Vector2 = base + Vector2((i - 1.5) * 0.02, -0.12 + absf(i - 1.5) * 0.02)
+				var t: float = clampf((p - base).dot(tip - base) / (tip - base).length_squared(), 0.0, 1.0)
+				inside = inside or p.distance_to(base.lerp(tip, t)) < 0.017
+			image.set_pixel(x, y, Color(1, 0, 0) if inside else Color(0, 0, 0))
+	return image
+
+
+## --demo=catalog|settings|placing|place|info|multi|collide|under|under_off|depth|depth_off|people|people_far|webcam
+##   (+ --view=Earth, --shot=path.png to save and quit)
 func _run_demo() -> void:
 	await get_tree().create_timer(0.6).timeout
 	match _demo:
@@ -1979,30 +1912,41 @@ func _run_demo() -> void:
 				pending.apply_transform()
 				_confirm_place(_desk_point(spot[1]))
 			_select(placements[1], 6, false)
-		"calibrate":   # the hand calibration circle, mid-countdown
-			_begin_calibration()
 		"collide":   # two objects dropped on the same spot: the second must end up beside the first
 			for body: int in [3, 4]:
 				_begin_add(body)
 				await get_tree().create_timer(0.3).timeout
 				_confirm_place(_desk_point(Vector3.ZERO))
 			_select(placements[1], 4, false)
-		"hand", "hand_off":   # hand occlusion pipeline check: one colour of the desk image acts as "skin"
+		"depth", "depth_off", "people", "people_far", "webcam":
+			# Real-world occlusion checks (RealOccluder). The desktop has no ARCore depth or phone camera,
+			# so "depth" / "people" feed hand-made data through the same shader path:
+			#   depth      – a real object in front of the planet's left part (hidden there) and another
+			#                behind its right part (planet stays visible there);  depth_off: same, turned off
+			#   people     – a hand-shaped person mask with no depth reading: the hand covers the planet
+			#   people_far – the same mask, but the depth map says that person is 0.5 m behind the planet
+			#   webcam     – live: start tools/webcam_segmenter.py and run with --webcam
 			_begin_add(_demo_view)
 			await get_tree().create_timer(0.3).timeout
 			_confirm_place(_desk_point(Vector3.ZERO))
 			_select(null)
 			await get_tree().create_timer(0.3).timeout
-			hand.visible = _demo == "hand"
-			# Below and left of the object, inside one colour bar of the recorded desk image: with
-			# "hand" the object is cut away wherever it lies over that colour (pretend it's a hand).
-			var desk: Dictionary = await hand.sample_region(ar.size * Vector2(0.44, 0.85), 20.0 * s)
-			hand.clear_backgrounds()   # placing learned the desk as background; forget it for this test
-			if not desk.is_empty():
-				hand.set_skin(desk.chroma, true)
-				print("hand demo: desk luma %.3f chroma %s" % [desk.luma, desk.chroma * 255.0])
-			else:
-				print("hand demo: no camera sample")
+			real_occluder.visible = _demo != "depth_off"   # off by default in the app; on for these demos
+			var centre: Vector3 = placements[0].world_pose().origin + Vector3.UP * placements[0].lift_world()
+			var distance: float = -(ar.camera.global_transform.affine_inverse() * centre).z
+			var at: Vector2 = ar.world_to_screen(centre) / ar.size
+			match _demo:
+				"depth", "depth_off":
+					real_occluder.set_test_depth(_demo_depth(at.x, distance - 0.12, distance + 0.3))
+				"people", "people_far":
+					real_occluder.segmenter.set_test_mask(_demo_hand_mask(at))
+					if _demo == "people_far":
+						real_occluder.set_test_depth(_demo_depth(-1.0, 0.0, distance + 0.5))   # all "far"
+			print("real occlusion demo: planet at %.2f m, %s" % [distance, real_occluder.describe_sources()])
+			print("real occlusion demo: person at centre %.2f, centre hidden %s" % [
+				real_occluder.segmenter.person_at(at), real_occluder.blocks(centre)])
+			if _demo == "webcam":
+				await get_tree().create_timer(4.0).timeout   # let the webcam stream arrive
 	if _shot_path != "":
 		await get_tree().create_timer(1.0).timeout
 		await RenderingServer.frame_post_draw

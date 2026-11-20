@@ -1,0 +1,205 @@
+diff --git a/src/core/ar_frame_packet.cpp b/src/core/ar_frame_packet.cpp
+index c5bedfc..4f3c5e2 100644
+--- a/src/core/ar_frame_packet.cpp
++++ b/src/core/ar_frame_packet.cpp
+@@ -30,6 +30,14 @@ void ARFramePacket::_bind_methods() {
+ 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "rgb_texture"), "", "get_rgb_texture");
+ 	ClassDB::bind_method(D_METHOD("get_imported_chroma"), &ARFramePacket::get_imported_chroma);
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "imported_chroma"), "", "get_imported_chroma");
++	ClassDB::bind_method(D_METHOD("get_depth_texture"), &ARFramePacket::get_depth_texture);
++	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "depth_texture", PROPERTY_HINT_RESOURCE_TYPE, "Texture2D"), "", "get_depth_texture");
++	ClassDB::bind_method(D_METHOD("get_depth_image"), &ARFramePacket::get_depth_image);
++	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "depth_image", PROPERTY_HINT_RESOURCE_TYPE, "Image"), "", "get_depth_image");
++	ClassDB::bind_method(D_METHOD("get_depth_display_transform"), &ARFramePacket::get_depth_display_transform);
++	ADD_PROPERTY(PropertyInfo(Variant::TRANSFORM2D, "depth_display_transform"), "", "get_depth_display_transform");
++	ClassDB::bind_method(D_METHOD("get_depth_timestamp_ns"), &ARFramePacket::get_depth_timestamp_ns);
++	ADD_PROPERTY(PropertyInfo(Variant::INT, "depth_timestamp_ns"), "", "get_depth_timestamp_ns");
+ 	ClassDB::bind_method(D_METHOD("get_tracking_valid"), &ARFramePacket::get_tracking_valid);
+ 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "tracking_valid"), "", "get_tracking_valid");
+ 	ClassDB::bind_method(D_METHOD("get_viewport_size"), &ARFramePacket::get_viewport_size);
+diff --git a/src/core/ar_frame_packet.h b/src/core/ar_frame_packet.h
+index 5310e1d..dd8d5d3 100644
+--- a/src/core/ar_frame_packet.h
++++ b/src/core/ar_frame_packet.h
+@@ -4,6 +4,7 @@
+ #include "ar_plane_snapshot.h"
+ #include "ar_anchor_tracker.h"
+ #include <godot_cpp/classes/ref_counted.hpp>
++#include <godot_cpp/classes/image.hpp>
+ #include <godot_cpp/classes/texture2d.hpp>
+ #include <godot_cpp/variant/dictionary.hpp>
+ #include <godot_cpp/variant/typed_array.hpp>
+@@ -41,6 +42,11 @@ class ARFramePacket : public RefCounted {
+ 	Ref<Texture2D> cbcr_texture;
+ 	Ref<Texture2D> rgb_texture;
+ 	bool imported_chroma = false;
++	// Depth API (ARCore): metres along the camera axis, FORMAT_RF; null when unsupported or not ready.
++	Ref<Texture2D> depth_texture;
++	Ref<Image> depth_image;
++	Transform2D depth_display_transform;   // view-normalized UV -> depth-image UV
++	int64_t depth_timestamp_ns = 0;
+ 	bool tracking_valid = false;
+ 	Vector2 viewport_size;
+ 	ARIntrinsics intrinsics;
+@@ -68,6 +74,10 @@ public:
+ 	Ref<Texture2D> get_cbcr_texture() const { return cbcr_texture; }
+ 	Ref<Texture2D> get_rgb_texture() const { return rgb_texture; }
+ 	bool get_imported_chroma() const { return imported_chroma; }
++	Ref<Texture2D> get_depth_texture() const { return depth_texture; }
++	Ref<Image> get_depth_image() const { return depth_image; }
++	Transform2D get_depth_display_transform() const { return depth_display_transform; }
++	int64_t get_depth_timestamp_ns() const { return depth_timestamp_ns; }
+ 	bool get_tracking_valid() const { return tracking_valid; }
+ 	Vector2 get_viewport_size() const { return viewport_size; }
+ 	int get_quarter_turns() const { return quarter_turns; }
+diff --git a/src/platform/android/arcore_api.h b/src/platform/android/arcore_api.h
+index 3f00b66..848e8c0 100644
+--- a/src/platform/android/arcore_api.h
++++ b/src/platform/android/arcore_api.h
+@@ -43,7 +43,8 @@
+ 	F(ArFrame_getUpdatedTrackData) F(ArTrackDataList_create) F(ArTrackDataList_destroy) \
+ 	F(ArTrackDataList_getSize) F(ArTrackDataList_acquireItem) F(ArTrackData_getFrameTimestamp) F(ArTrackData_getData) F(ArTrackData_release) \
+ 	F(ArFrame_acquirePointCloud) F(ArPointCloud_getNumberOfPoints) F(ArPointCloud_getData) \
+-	F(ArPointCloud_release)
++	F(ArPointCloud_release) \
++	F(ArSession_isDepthModeSupported) F(ArConfig_setDepthMode) F(ArFrame_acquireDepthImage16Bits)
+ 
+ struct ARCoreApi {
+ #define DECLARE_ARCORE(name) decltype(&::name) name = nullptr;
+diff --git a/src/platform/android/arcore_frame.cpp b/src/platform/android/arcore_frame.cpp
+index 3b41e78..855ce64 100644
+--- a/src/platform/android/arcore_frame.cpp
++++ b/src/platform/android/arcore_frame.cpp
+@@ -249,6 +249,7 @@ void ARCoreInterface::build_packet(int64_t p_timestamp) {
+ 			stats_usec = tick_usec() - stats_start;
+ 		}
+ 	}
++	update_depth(**packet);
+ 	const bool changed_planes = copy_planes(**packet);
+ 	std::map<int64_t, ArPlane *> native_planes;
+ 	for (const auto &plane : planes) native_planes.emplace(plane.second.id, plane.first);
+@@ -357,6 +358,70 @@ void ARCoreInterface::build_packet(int64_t p_timestamp) {
+ 	if (changed_planes) call_deferred("emit_signal", "planes_changed");
+ }
+ 
++// Depth API: copy the latest smoothed depth map (millimetres, DEPTH16) into an RF texture in metres.
++// Pixels without an estimate become DEPTH_UNKNOWN_M: far away, so they never occlude anything, and
++// bilinear filtering next to them stays conservative.
++void ARCoreInterface::update_depth(ARFramePacket &r_packet) {
++	if (!depth_supported) return;
++	constexpr float DEPTH_UNKNOWN_M = 1000.0f;
++	ArImage *image = nullptr;
++	const ArStatus status = api.ArFrame_acquireDepthImage16Bits(session, frame, &image);
++	if (status == AR_SUCCESS && image) {
++		int64_t timestamp = 0;
++		int32_t width = 0, height = 0, count = 0;
++		ArImageFormat format;
++		api.ArImage_getTimestamp(session, image, &timestamp);
++		api.ArImage_getWidth(session, image, &width);
++		api.ArImage_getHeight(session, image, &height);
++		api.ArImage_getNumberOfPlanes(session, image, &count);
++		api.ArImage_getFormat(session, image, &format);
++		if (timestamp != depth_timestamp && format == AR_IMAGE_FORMAT_DEPTH16 && count >= 1 &&
++				width > 0 && height > 0 && width <= 2048 && height <= 2048) {
++			const uint8_t *data = nullptr;
++			int32_t length = 0, row_stride = 0, pixel_stride = 0;
++			api.ArImage_getPlaneData(session, image, 0, &data, &length);
++			api.ArImage_getPlaneRowStride(session, image, 0, &row_stride);
++			api.ArImage_getPlanePixelStride(session, image, 0, &pixel_stride);
++			if (data && pixel_stride >= 2 && row_stride >= width * pixel_stride &&
++					int64_t(length) >= int64_t(row_stride) * (height - 1) + int64_t(width) * pixel_stride) {
++				depth_bytes.resize(int64_t(width) * height * 4);
++				float *out = reinterpret_cast<float *>(depth_bytes.ptrw());
++				for (int y = 0; y < height; ++y) {
++					const uint8_t *row = data + size_t(y) * row_stride;
++					for (int x = 0; x < width; ++x) {
++						const uint8_t *pixel = row + size_t(x) * pixel_stride;
++						const uint16_t mm = uint16_t(pixel[0] | (pixel[1] << 8));   // little-endian
++						out[y * width + x] = mm ? mm * 0.001f : DEPTH_UNKNOWN_M;
++					}
++				}
++				depth_image = Image::create_from_data(width, height, false, Image::FORMAT_RF, depth_bytes);
++				depth_slot ^= 1;
++				Ref<ImageTexture> &texture = depth_textures[depth_slot];
++				if (texture.is_null() || texture->get_width() != width || texture->get_height() != height) {
++					texture = ImageTexture::create_from_image(depth_image);
++				} else {
++					texture->update(depth_image);
++				}
++				depth_timestamp = timestamp;
++				increment("depth_images");
++			}
++		}
++		api.ArImage_release(image);
++	} else if (status == AR_ERROR_NOT_YET_AVAILABLE) {
++		increment("depth_not_yet_available");
++	}
++	if (depth_image.is_null()) return;
++	// The depth map is aligned with the CPU camera image (same field of view).
++	const float corners[] = {0,0, 1,0, 0,1};
++	float mapped[6];
++	api.ArFrame_transformCoordinates2d(session, frame, AR_COORDINATES_2D_VIEW_NORMALIZED, 3, corners, AR_COORDINATES_2D_IMAGE_NORMALIZED, mapped);
++	const Vector2 origin(mapped[0], mapped[1]);
++	r_packet.depth_display_transform = Transform2D(Vector2(mapped[2], mapped[3]) - origin, Vector2(mapped[4], mapped[5]) - origin, origin);
++	r_packet.depth_texture = depth_textures[depth_slot];
++	r_packet.depth_image = depth_image;
++	r_packet.depth_timestamp_ns = depth_timestamp;
++}
++
+ int64_t ARCoreInterface::ensure_plane(ArPlane *p_plane) {
+ 	auto found = planes.find(p_plane);
+ 	if (found != planes.end()) {
+diff --git a/src/platform/android/arcore_interface.cpp b/src/platform/android/arcore_interface.cpp
+index 56ed584..a7b55bd 100644
+--- a/src/platform/android/arcore_interface.cpp
++++ b/src/platform/android/arcore_interface.cpp
+@@ -300,8 +300,23 @@ void ARCoreInterface::create_session() {
+ 	api.ArConfig_setPlaneFindingMode(session, config, ArPlaneFindingMode(plane_finding_mode));
+ 	api.ArConfig_setLightEstimationMode(session, config, AR_LIGHT_ESTIMATION_MODE_DISABLED);
+ 	api.ArConfig_setFocusMode(session, config, AR_FOCUS_MODE_AUTO);
++	// Depth API: per-pixel depth for occlusion, on every device that supports it (the camera config is
++	// already chosen, which the answer depends on). Depth from motion needs no depth sensor.
++	int32_t depth_ok = 0;
++	api.ArSession_isDepthModeSupported(session, AR_DEPTH_MODE_AUTOMATIC, &depth_ok);
++	depth_supported = depth_ok != 0;
++	depth_image.unref();
++	depth_timestamp = 0;
++	api.ArConfig_setDepthMode(session, config, depth_supported ? AR_DEPTH_MODE_AUTOMATIC : AR_DEPTH_MODE_DISABLED);
+ 	start = tick_usec();
+ 	status = api.ArSession_configure(session, config);
++	if (status != AR_SUCCESS && depth_supported) {
++		// Never lose AR over depth: retry without it.
++		depth_supported = false;
++		api.ArConfig_setDepthMode(session, config, AR_DEPTH_MODE_DISABLED);
++		status = api.ArSession_configure(session, config);
++	}
++	diagnostics["depth_supported"] = depth_supported;
+ 	timings["configure"] = (tick_usec() - start) / 1000.0;
+ 	if (status != AR_SUCCESS) { fail(status, "configure"); release_session(); return; }
+ 	refresh_plane_finding_mode();
+diff --git a/src/platform/android/arcore_interface.h b/src/platform/android/arcore_interface.h
+index 60ee61f..6e961e1 100644
+--- a/src/platform/android/arcore_interface.h
++++ b/src/platform/android/arcore_interface.h
+@@ -127,6 +127,13 @@ private:
+ 	std::vector<double> frame_setup_times;
+ 	size_t frame_setup_cursor = 0;
+ 	uint64_t frame_setup_swap = 0;
++	// Depth API (AR_DEPTH_MODE_AUTOMATIC): metres along the camera axis, aligned with the CPU image.
++	bool depth_supported = false;
++	int64_t depth_timestamp = 0;
++	Ref<ImageTexture> depth_textures[2];   // alternated, so a frame in flight never sees a half-updated map
++	int depth_slot = 0;
++	Ref<Image> depth_image;
++	PackedByteArray depth_bytes;
+ 
+ 	bool on_owner_thread() const;
+ 	void set_state(PocketAR::SessionState p_state);
+@@ -150,6 +157,7 @@ private:
+ 	int64_t ensure_plane(ArPlane *p_plane);
+ 	Transform3D read_pose() const;
+ 	void build_packet(int64_t p_timestamp);
++	void update_depth(ARFramePacket &r_packet);
+ 	TextureSlot *find_texture_slot();
+ 	bool texture_slot_active(const TextureSlot &p_slot) const;
+ 	void inspect_projection(const ArCamera *p_camera, const float *p_projection);
