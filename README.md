@@ -108,10 +108,6 @@ godot -- --demo=<catalog|settings|placing|place|air|info|multi|collide|under|und
 - **People segmentation plugin** (`android_plugins/people_segmenter`, Java + MediaPipe): `android\build\gradlew.bat -p android_plugins\people_segmenter assembleRelease` copies the AAR to `addons/people_segmenter/bin/`, and Android exports pick it up automatically.
 - **Depth-enabled PocketAR:** PocketAR 0.0.2 doesn't turn on ARCore's Depth API. `native/pocketar-depth.patch` adds it: it enables `AR_DEPTH_MODE_AUTOMATIC` on supported phones and adds `depth_texture`, `depth_image` and `depth_display_transform` to `ARFramePacket`. Apply it to [PocketAR](https://github.com/doublesymmetry/pocketar) at revision `e572a7b`, build the Android library with SCons (`scons platform=android arch=arm64 target=template_debug` and `template_release`) and Gradle (`android/`), then copy the AARs over `addons/pocketar/bin/android/`. Without it the app still works, with people segmentation and surface occlusion only.
 
-## Documentation
-
-A study guide explaining how the app works is in [docs/PlanetsAR_StudyGuide.pdf](docs/PlanetsAR_StudyGuide.pdf).
-
 ## Course
 
 CEN451 – Introduction to Mixed Reality Applications
