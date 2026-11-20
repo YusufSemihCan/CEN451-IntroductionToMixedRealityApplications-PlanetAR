@@ -1,4 +1,5 @@
 # Planets AR
+Yusuf Semih Can 2022555475
 
 An augmented reality Solar System app for Android, made for the **CEN451 – Introduction to Mixed Reality Applications** course.
 
