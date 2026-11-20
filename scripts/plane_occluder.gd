@@ -16,8 +16,9 @@ extends Node3D
 ##
 ## Requires ARView.Composition.IN_SCENE (the camera is drawn inside the 3D scene).
 ## Add under ARView.scene_root and assign [member ar_view] before adding to the tree.
-## Limitations: only surfaces ARCore/ARKit detected as planes occlude. People, hands, furniture and
-## undetected walls do not – that needs a depth map, which PocketAR does not expose.
+## Limitations: only surfaces ARCore/ARKit detected as planes occlude. Furniture, people and
+## undetected walls do not – that needs a depth map, which PocketAR does not expose. The user's own
+## hand is handled separately, from the camera image (HandOccluder).
 
 ## Pushed this far behind each detected surface (metres) so content resting on a plane
 ## and the plane visualizer never z-fight with the occluder.
@@ -87,16 +88,22 @@ func _on_packet(packet: ARFramePacket) -> void:
 
 ## Feed the occluder the same camera image the background is showing this frame.
 func _update_camera_textures(packet: ARFramePacket) -> void:
-	_material.set_shader_parameter("y_texture", packet.y_texture)
-	_material.set_shader_parameter("cbcr_texture", packet.cbcr_texture)
-	_material.set_shader_parameter("rgb_texture", packet.rgb_texture)
-	_material.set_shader_parameter("rgb_input", packet.rgb_texture != null)
-	_material.set_shader_parameter("imported_chroma", packet.imported_chroma)
-	var uv: Transform2D = packet.display_transform
-	_material.set_shader_parameter("display_transform",
-		Basis(Vector3(uv.x.x, uv.x.y, 0), Vector3(uv.y.x, uv.y.y, 0), Vector3(uv.origin.x, uv.origin.y, 1)))
 	# Without a camera image the occluders would paint black patches – better to not occlude at all.
-	_has_image = packet.rgb_texture != null or (packet.y_texture != null and packet.cbcr_texture != null)
+	_has_image = apply_camera_image(_material, packet)
+
+
+## Give [param material] (a shader that includes camera_sample.gdshaderinc) the camera image of
+## [param packet]. Returns false when the packet carries no image. Shared with HandOccluder.
+static func apply_camera_image(material: ShaderMaterial, packet: ARFramePacket) -> bool:
+	material.set_shader_parameter("y_texture", packet.y_texture)
+	material.set_shader_parameter("cbcr_texture", packet.cbcr_texture)
+	material.set_shader_parameter("rgb_texture", packet.rgb_texture)
+	material.set_shader_parameter("rgb_input", packet.rgb_texture != null)
+	material.set_shader_parameter("imported_chroma", packet.imported_chroma)
+	var uv: Transform2D = packet.display_transform
+	material.set_shader_parameter("display_transform",
+		Basis(Vector3(uv.x.x, uv.x.y, 0), Vector3(uv.y.x, uv.y.y, 0), Vector3(uv.origin.x, uv.origin.y, 1)))
+	return packet.rgb_texture != null or (packet.y_texture != null and packet.cbcr_texture != null)
 
 
 func _update_planes(packet: ARFramePacket) -> void:

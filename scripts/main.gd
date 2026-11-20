@@ -9,7 +9,10 @@ extends Control
 ##
 ## Surfaces:  SurfaceLocator falls back from a detected plane → the extension of a partly detected plane
 ##            (shiny / plain tables) → mid-air, so placing never silently fails. Detected walls and
-##            tables also hide planets behind them (PlaneOccluder).
+##            tables also hide planets behind them (PlaneOccluder), and so does the user's hand
+##            (HandOccluder, found by skin colour in the camera image; calibrated in Settings).
+## Collisions: objects are solid cylinders (Placement.would_overlap). Previews and dragged objects
+##            slide around the others, resizing stops at a neighbour, and placing needs free room.
 ## Gestures:  tap object = select + facts · tap the same spot again = next object under the finger
 ##            (cycles through overlapping / touching objects) · drag object = move it · drag elsewhere =
 ##            rotate the selection · 2-finger pinch = resize · 2-finger twist = rotate ·
@@ -47,6 +50,13 @@ const UI_SCALE_NAMES: Array[String] = ["Small", "Normal", "Large", "Huge"]
 const SETTINGS_PATH: String = "user://settings.cfg"
 ## One tap on a size − / + button changes the size by this factor.
 const SIZE_STEP: float = 1.15
+## Objects are solid: their collision cylinders (Placement.would_overlap) keep at least this much
+## room between them (metres), so the selection rings never touch.
+const COLLISION_GAP: float = 0.01
+## Rounds of pushing an object out of its neighbours (pushing it out of one may push it into another).
+const COLLISION_ROUNDS: int = 6
+## Hand calibration: seconds the user has to hold their hand inside the circle.
+const CALIBRATION_MS: int = 3000
 
 ## Shorter names for the card's fact tiles.
 const FACT_KEYS: Dictionary = {
@@ -63,6 +73,7 @@ var ar: ARView
 var locator: SurfaceLocator
 var overlay: SurfaceOverlay
 var occluder: PlaneOccluder        # detected surfaces hide planets behind them
+var hand: HandOccluder             # the user's hand in front of the camera hides planets too
 var shadow_light: DirectionalLight3D   # casts the planets' shadows onto real surfaces
 var reticle: Reticle
 
@@ -76,6 +87,7 @@ var _pending_restore: Transform3D  # where a moved object goes back to on Cancel
 var _pending_restore_kind: int = SurfaceLocator.Kind.SURFACE   # …and whether it was on a surface there
 var _preview_kind: int = SurfaceLocator.Kind.NONE
 var _preview_snap: bool = true
+var _preview_blocked: Placement    # the preview has no room: it would sink into this object
 
 # --- settings
 var speed_index: int = 1
@@ -85,6 +97,10 @@ var show_labels: bool = true
 var always_show_surfaces: bool = false
 var show_shadows: bool = true
 var ui_scale_index: int = 1        # index into UI_SCALES, saved in SETTINGS_PATH
+var _hand_skin: Vector2 = HandOccluder.DEFAULT_SKIN   # skin chroma (Cb, Cr), saved in SETTINGS_PATH
+var _hand_calibrated: bool = false
+var _calibrating: bool = false     # the user is holding their hand inside the calibration circle
+var _calibrate_at: int = 0         # ticks (ms) when the hand colour is sampled
 
 # --- touch
 var _touches: Dictionary = {}      # finger index -> view-local position
@@ -138,6 +154,10 @@ var labels_toggle: CheckButton
 var surfaces_toggle: CheckButton
 var occlusion_toggle: CheckButton
 var shadows_toggle: CheckButton
+var hand_toggle: CheckButton
+var calibrate_button: Button
+var calibrate_reset: Button
+var calibration_guide: Control     # circle the hand is held in while calibrating
 var speed_buttons: Array[Button] = []
 var ui_scale_buttons: Array[Button] = []
 var size_slider: HSlider           # card: size of the selected object (log scale)
@@ -229,6 +249,12 @@ func _start_ar() -> void:
 	occluder.name = "Occlusion"
 	occluder.ar_view = ar
 	ar.scene_root.add_child(occluder)
+	# The user's hand (found in the camera image by its skin colour) is drawn over the planets.
+	hand = HandOccluder.new()
+	hand.name = "HandOcclusion"
+	hand.ar_view = ar
+	ar.scene_root.add_child(hand)
+	hand.set_skin(_hand_skin, _hand_calibrated)
 	_add_shadow_light()
 	reticle = Reticle.new()
 	reticle.name = "Reticle"
@@ -279,6 +305,11 @@ func _process(delta: float) -> void:
 		reticle.visible = false
 	overlay.visible = pending != null or always_show_surfaces
 	_update_label_occlusion()
+	if _calibrating:
+		calibration_guide.queue_redraw()   # the progress arc fills up
+		if _calibrate_at > 0 and Time.get_ticks_msec() >= _calibrate_at:
+			_calibrate_at = 0
+			_finish_calibration()
 	_update_hint()
 
 
@@ -337,6 +368,7 @@ func _cancel_place() -> void:
 		return
 	var p := pending
 	pending = null
+	_preview_blocked = null
 	if pending_is_new:
 		p.destroy(ar)
 	else:
@@ -351,13 +383,18 @@ func _cancel_place() -> void:
 func _update_preview(delta: float) -> void:
 	var result: SurfaceLocator.Result = locator.locate(ar.size * 0.5, _air_distance(pending))
 	_preview_kind = result.kind
-	place_button.disabled = result.kind == SurfaceLocator.Kind.NONE
 	reticle.show_at(result.kind, result.pose, ar.camera.global_position)
 	overlay.focus = result.pose.origin if result.kind != SurfaceLocator.Kind.NONE else Vector3(0, -1000, 0)
 	if result.kind == SurfaceLocator.Kind.NONE:
+		_preview_blocked = null
+		place_button.disabled = true
 		pending.rig.visible = false
 		return
+	# Aiming at (or next to) another object: the preview slides out beside it instead of into it.
 	var pose: Transform3D = _content_pose(pending, result)
+	pose.origin = _push_clear(pending, pose.origin)
+	_preview_blocked = _first_collision(pending, pose.origin, pending.scale)
+	place_button.disabled = _preview_blocked != null
 	if _preview_snap or not pending.rig.visible:
 		pending.rig.global_transform = pose
 		_preview_snap = false
@@ -375,14 +412,22 @@ func _confirm_place(point: Vector2) -> void:
 	if result.kind == SurfaceLocator.Kind.NONE:
 		_toast("Tracking is lost. Move the phone slowly and try again.")
 		return
+	var pose: Transform3D = _content_pose(pending, result)
+	pose.origin = _push_clear(pending, pose.origin)
+	var blocker: Placement = _first_collision(pending, pose.origin, pending.scale)
+	if blocker != null:
+		_toast("No room here: it would go inside %s. Aim at a free spot or make it smaller." % blocker.display_name())
+		return
 	var p := pending
 	pending = null
+	_preview_blocked = null
 	p.set_preview_kind(result.kind)   # the tapped spot may differ from the centre preview (surface vs air)
 	p.set_preview_kind(SurfaceLocator.Kind.NONE)
-	p.anchor_to(ar, _content_pose(p, result), result.hit)
+	p.anchor_to(ar, pose, result.hit)
 	p.rig.visible = true
 	if pending_is_new:
 		placements.append(p)
+	_learn_background(p)
 	match result.kind:
 		SurfaceLocator.Kind.EXTENDED:
 			_toast("Placed on the estimated surface.")
@@ -409,6 +454,7 @@ func _delete(p: Placement) -> void:
 	if selected == p:
 		_select(null)
 	placements.erase(p)
+	hand.forget_background(p.get_instance_id())
 	p.destroy(ar)
 	_toast("Removed %s." % p.display_name())
 	_refresh_ui()
@@ -419,10 +465,12 @@ func _clear_all() -> void:
 		if not placements.has(pending):
 			pending.destroy(ar)
 		pending = null
+	_preview_blocked = null
 	_select(null)
 	for p: Placement in placements:
 		p.destroy(ar)
 	placements.clear()
+	hand.clear_backgrounds()
 	_refresh_ui()
 
 
@@ -436,6 +484,89 @@ func _free_layer() -> int:
 		if not used & (1 << bit):
 			return 1 << bit
 	return 1
+
+
+# ================================================================ collisions
+# Objects are solid (see Placement.would_overlap): a preview or a dragged object slides around the
+# objects it runs into, an object can't be grown into its neighbours, and it can't be placed where
+# there is no room. Objects at different heights (table vs floor) don't collide.
+
+## The objects [param p] must keep clear of: every placed object except itself. The one being
+## placed is still in flight (it is pushed clear itself), so it never blocks the others.
+func _obstacles(p: Placement) -> Array[Placement]:
+	var list: Array[Placement] = []
+	for other: Placement in placements:
+		if other != p and other != pending and is_instance_valid(other.rig) and other.rig.is_inside_tree():
+			list.append(other)
+	return list
+
+
+## The first object [param p] would overlap with its base at [param base] and scale [param at_scale], or null.
+func _first_collision(p: Placement, base: Vector3, at_scale: float) -> Placement:
+	for other: Placement in _obstacles(p):
+		if p.would_overlap(other, base, at_scale, COLLISION_GAP):
+			return other
+	return null
+
+
+## [param base] moved sideways (keeping its height) until [param p] no longer overlaps anything,
+## by pushing it out of each object it overlaps along the line between their centres.
+## Can still overlap when the objects are packed too tightly; check with _first_collision.
+func _push_clear(p: Placement, base: Vector3) -> Vector3:
+	var others: Array[Placement] = _obstacles(p)
+	for _round in COLLISION_ROUNDS:
+		var moved: bool = false
+		for other: Placement in others:
+			if not p.would_overlap(other, base, p.scale, COLLISION_GAP):
+				continue
+			var o: Vector3 = other.world_pose().origin
+			var away := Vector2(base.x - o.x, base.z - o.z)
+			if away.length_squared() < 1e-8:   # dead centre: step out towards the viewer
+				var eye: Vector3 = ar.camera.global_position
+				away = Vector2(eye.x - o.x, eye.z - o.z)
+				if away.length_squared() < 1e-8:
+					away = Vector2.RIGHT
+			var reach: float = p.collision_radius() + other.collision_radius() + COLLISION_GAP + 0.001
+			var spot: Vector2 = Vector2(o.x, o.z) + away.normalized() * reach
+			base.x = spot.x
+			base.z = spot.y
+			moved = true
+		if not moved:
+			break
+	return base
+
+
+## The largest size up to [param wanted] at which [param p] still fits between its neighbours.
+## Shrinking always fits. The object being placed is pushed clear instead, so it may grow freely.
+func _fit_scale(p: Placement, wanted: float) -> float:
+	wanted = clampf(wanted, Placement.MIN_SCALE, Placement.MAX_SCALE)
+	if p == pending or wanted <= p.scale:
+		return wanted
+	var base: Vector3 = p.world_pose().origin
+	if _first_collision(p, base, wanted) == null:
+		return wanted
+	if _first_collision(p, base, p.scale) != null:
+		return p.scale   # already touching (e.g. the anchors drifted): don't grow further into it
+	var lo: float = p.scale   # fits
+	var hi: float = wanted    # doesn't
+	for _step in 12:
+		var mid: float = (lo + hi) * 0.5
+		if _first_collision(p, base, mid) == null:
+			lo = mid
+		else:
+			hi = mid
+	return lo
+
+
+## Resize [param p] to [param wanted], stopping where it would touch another object.
+func _set_scale(p: Placement, wanted: float) -> void:
+	var fitted: float = _fit_scale(p, wanted)
+	if fitted < clampf(wanted, Placement.MIN_SCALE, Placement.MAX_SCALE) - 1e-5:
+		var blocker: Placement = _first_collision(p, p.world_pose().origin, wanted)
+		if blocker != null:
+			_toast("No room to grow: it would go inside %s. Move it away first." % blocker.display_name())
+	p.scale = fitted
+	p.apply_transform()
 
 
 ## Select [param p] (or nothing) and show [param body]'s facts in the card.
@@ -669,7 +800,8 @@ func _drag_move(point: Vector2) -> void:
 	var on_plane: Variant = _drag_plane.intersects_ray(ray.origin, ray.direction)
 	if on_plane == null:
 		return
-	var position: Vector3 = (on_plane as Vector3) + _drag_offset
+	# Dragged into another object: it slides around it instead of going inside.
+	var position: Vector3 = _push_clear(_drag_target, (on_plane as Vector3) + _drag_offset)
 	if ar.camera.global_position.distance_to(position) < 8.0:   # don't fling it to the horizon
 		_drag_target.rig.global_position = position
 
@@ -686,6 +818,7 @@ func _end_drag() -> void:
 			if result.kind == SurfaceLocator.Kind.SURFACE and result.pose.origin.distance_to(pose.origin) < 0.03:
 				hit = result.hit   # dropped on a detected surface: attach the anchor to it
 		p.anchor_to(ar, pose, hit)
+		_learn_background(p)
 	_dragging = false
 	_drag_target = null
 
@@ -737,8 +870,7 @@ func _update_pinch() -> void:
 	var a: Vector2 = pts[0]
 	var b: Vector2 = pts[1]
 	_pinch_target.yaw = _pinch_yaw - angle_difference(_pinch_angle, (b - a).angle())
-	_pinch_target.scale = _pinch_scale * a.distance_to(b) / _pinch_dist
-	_pinch_target.apply_transform()
+	_set_scale(_pinch_target, _pinch_scale * a.distance_to(b) / _pinch_dist)
 	_sync_size_ui()
 
 
@@ -746,8 +878,7 @@ func _update_pinch() -> void:
 func _resize(p: Placement, factor: float) -> void:
 	if p == null:
 		return
-	p.scale *= factor
-	p.apply_transform()
+	_set_scale(p, p.scale * factor)
 	_sync_size_ui()
 
 
@@ -802,13 +933,83 @@ func _load_settings() -> void:
 	var config := ConfigFile.new()
 	if config.load(SETTINGS_PATH) == OK:
 		ui_scale_index = clampi(int(config.get_value("ui", "scale_index", ui_scale_index)), 0, UI_SCALES.size() - 1)
+		_hand_calibrated = bool(config.get_value("hand", "calibrated", false))
+		var skin: Variant = config.get_value("hand", "skin", HandOccluder.DEFAULT_SKIN)
+		_hand_skin = skin if skin is Vector2 else HandOccluder.DEFAULT_SKIN
 
 
 func _save_settings() -> void:
 	var config := ConfigFile.new()
 	config.load(SETTINGS_PATH)   # keep any other keys
 	config.set_value("ui", "scale_index", ui_scale_index)
+	config.set_value("hand", "calibrated", _hand_calibrated)
+	config.set_value("hand", "skin", _hand_skin)
 	config.save(SETTINGS_PATH)
+
+
+# ================================================================ hand occlusion
+
+## Show the calibration circle; in CALIBRATION_MS the hand colour inside it is sampled.
+func _begin_calibration() -> void:
+	sheet = Sheet.NONE
+	hand.visible = true
+	_calibrating = true
+	_calibrate_at = Time.get_ticks_msec() + CALIBRATION_MS
+	_refresh_ui()
+
+
+func _finish_calibration() -> void:
+	var error: String = await hand.calibrate(ar.size * 0.5, _calibration_radius())
+	_calibrating = false
+	if error.is_empty():
+		_hand_skin = hand.skin_center
+		_hand_calibrated = true
+		_save_settings()
+		_toast("Calibrated. Wave your hand in front of a planet to try it.")
+	else:
+		_toast(error)
+	_refresh_ui()
+
+
+func _reset_calibration() -> void:
+	_hand_skin = HandOccluder.DEFAULT_SKIN
+	_hand_calibrated = false
+	hand.set_skin(_hand_skin, false)
+	_save_settings()
+	_toast("Hand occlusion uses a typical skin colour again.")
+	_refresh_ui()
+
+
+## Radius (view pixels) of the circle the hand is held in while calibrating.
+func _calibration_radius() -> float:
+	return minf(ar.size.x, ar.size.y) * 0.13
+
+
+## Remember the colour of the real scene behind [param p] (e.g. a wooden table), so HandOccluder
+## never mistakes it for a hand and makes the object vanish. Sampled right after placing or
+## dropping it, when the user's hand is on the screen rather than in front of the camera.
+func _learn_background(p: Placement) -> void:
+	var centre: Vector3 = p.world_pose().origin + Vector3.UP * p.lift_world()
+	var screen: Vector2 = ar.world_to_screen(centre)
+	if screen == Vector2.INF or not Rect2(Vector2.ZERO, ar.size).has_point(screen):
+		return
+	var radius: float = 30.0 * s
+	var edge: Vector2 = ar.world_to_screen(centre + ar.camera.global_basis.x * p.collision_radius() * 0.5)
+	if edge != Vector2.INF:
+		radius = clampf(screen.distance_to(edge), 10.0 * s, 70.0 * s)
+	hand.learn_background(p.get_instance_id(), screen, radius)
+
+
+## The ring the hand is held in while calibrating, with an arc that fills up during the countdown.
+func _draw_calibration_guide() -> void:
+	var g: Control = calibration_guide
+	var centre: Vector2 = g.size * 0.5
+	var radius: float = _calibration_radius()
+	var left: float = clampf(float(_calibrate_at - Time.get_ticks_msec()) / CALIBRATION_MS, 0.0, 1.0)
+	g.draw_circle(centre, radius, Color(UiKit.ACCENT, 0.12))
+	g.draw_arc(centre, radius, 0.0, TAU, 96, Color(1, 1, 1, 0.55), 2.0 * s, true)
+	if _calibrate_at > 0:
+		g.draw_arc(centre, radius + 6.0 * s, -PI * 0.5, -PI * 0.5 + TAU * (1.0 - left), 96, UiKit.ACCENT, 4.0 * s, true)
 
 
 func _all_objects() -> Array[Placement]:
@@ -838,7 +1039,11 @@ func _update_hint() -> void:
 	var text: String
 	var dot: Color = UiKit.GOOD
 	var state: int = ar.session_state
-	if Time.get_ticks_msec() < _toast_until:
+	if _calibrating:
+		var seconds: int = ceili(maxf(0.0, _calibrate_at - Time.get_ticks_msec()) / 1000.0)
+		text = "Hold your open hand in the circle so your skin fills it… %d" % seconds
+		dot = UiKit.WARN
+	elif Time.get_ticks_msec() < _toast_until:
 		text = _toast_text
 	else:
 		match state:
@@ -896,6 +1101,8 @@ func _update_hint() -> void:
 func _tracking_hint() -> String:
 	if pending != null:
 		var what: String = pending.display_name()
+		if _preview_blocked != null and _preview_kind != SurfaceLocator.Kind.NONE:
+			return "No room here: it would go inside %s. Aim at a free spot or make it smaller." % _preview_blocked.display_name()
 		match _preview_kind:
 			SurfaceLocator.Kind.SURFACE:
 				return "Surface found. Tap Place, or tap where you want %s." % what
@@ -982,6 +1189,12 @@ func _build_ui() -> void:
 	ar.hud.add_child(ui)
 	ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_add_vignette()
+	calibration_guide = Control.new()
+	calibration_guide.name = "CalibrationGuide"
+	calibration_guide.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	calibration_guide.draw.connect(_draw_calibration_guide)
+	ui.add_child(calibration_guide)
+	calibration_guide.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	var margin := MarginContainer.new()
 	margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1269,9 +1482,8 @@ func _build_size_row() -> HBoxContainer:
 	size_slider.value_changed.connect(func(value: float) -> void:
 		if _size_syncing or selected == null:
 			return
-		selected.scale = exp(value)
-		selected.apply_transform()
-		size_value.text = "%d%%" % selected.size_percent())
+		_set_scale(selected, exp(value))
+		_sync_size_ui())   # snaps the slider back if it would have grown into a neighbour
 	row.add_child(size_slider)
 	var bigger := UiKit.button("", "plus", "GhostButton", s)
 	bigger.tooltip_text = "Bigger"
@@ -1390,13 +1602,30 @@ func _build_settings(view: Vector2) -> PanelContainer:
 	surfaces_toggle = _toggle("Always show detected surfaces", "grid", func(on: bool) -> void: always_show_surfaces = on)
 	occlusion_toggle = _toggle("Real surfaces hide planets", "layers", func(on: bool) -> void: occluder.visible = on)
 	shadows_toggle = _toggle("Shadows on real surfaces", "shadow", _set_shadows)
+	hand_toggle = _toggle("Your hand hides planets", "hand", func(on: bool) -> void: hand.visible = on)
 	box.add_child(_section("VIEW"))
 	for toggle: CheckButton in [orbits_toggle, labels_toggle, surfaces_toggle]:
 		box.add_child(toggle)
 	box.add_child(HSeparator.new())
 	box.add_child(_section("REALISM"))
-	for toggle: CheckButton in [occlusion_toggle, shadows_toggle]:
+	for toggle: CheckButton in [occlusion_toggle, shadows_toggle, hand_toggle]:
 		box.add_child(toggle)
+	# Hand occlusion finds the hand by its colour: calibrating to the user's skin and light makes it
+	# much more reliable. ↺ goes back to the built-in typical skin colour.
+	var calibrate_row := _hbox(6)
+	calibrate_button = UiKit.button("Calibrate to my hand", "hand", "RowButton", s)
+	calibrate_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	calibrate_button.custom_minimum_size.y = 44 * s
+	calibrate_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	calibrate_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	calibrate_button.pressed.connect(_begin_calibration)
+	calibrate_row.add_child(calibrate_button)
+	calibrate_reset = UiKit.button("", "reset", "GhostButton", s)
+	calibrate_reset.tooltip_text = "Use a typical skin colour"
+	calibrate_reset.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	calibrate_reset.pressed.connect(_reset_calibration)
+	calibrate_row.add_child(calibrate_reset)
+	box.add_child(calibrate_row)
 
 	box.add_child(HSeparator.new())
 	box.add_child(_section("TIME SPEED"))
@@ -1572,11 +1801,11 @@ func _build_card(view: Vector2) -> PanelContainer:
 	reset.tooltip_text = "Back to the original size and rotation"
 	reset.pressed.connect(func() -> void:
 		if selected != null:
-			selected.scale = Placement.DEFAULT_SCALE
 			selected.yaw = 0.0
-			selected.apply_transform()
+			_set_scale(selected, Placement.DEFAULT_SCALE)
 			_sync_size_ui()
-			_toast("Size and rotation reset."))
+			if selected.scale == Placement.DEFAULT_SCALE:
+				_toast("Size and rotation reset."))
 	actions.add_child(reset)
 	var delete := UiKit.tool_button("Delete", "trash", "ToolDangerButton", s)
 	delete.pressed.connect(func() -> void: _delete(selected))
@@ -1619,6 +1848,10 @@ func _refresh_ui() -> void:
 	orbits_toggle.set_pressed_no_signal(show_orbits)
 	labels_toggle.set_pressed_no_signal(show_labels)
 	occlusion_toggle.set_pressed_no_signal(occluder.visible)
+	hand_toggle.set_pressed_no_signal(hand.visible)
+	calibrate_button.text = "Recalibrate my hand" if _hand_calibrated else "Calibrate to my hand"
+	calibrate_reset.visible = _hand_calibrated
+	calibration_guide.visible = _calibrating
 	shadows_toggle.set_pressed_no_signal(show_shadows)
 	surfaces_toggle.set_pressed_no_signal(always_show_surfaces)
 	for i in speed_buttons.size():
@@ -1704,7 +1937,7 @@ func _desk_point(world: Vector3) -> Vector2:
 	return ar.size * 0.5 if point == Vector2.INF else point
 
 
-## --demo=catalog|settings|placing|place|info|multi  (+ --view=Earth, --shot=path.png to save and quit)
+## --demo=catalog|settings|placing|place|info|multi|collide|calibrate|hand|hand_off  (+ --view=Earth, --shot=path.png to save and quit)
 func _run_demo() -> void:
 	await get_tree().create_timer(0.6).timeout
 	match _demo:
@@ -1746,6 +1979,30 @@ func _run_demo() -> void:
 				pending.apply_transform()
 				_confirm_place(_desk_point(spot[1]))
 			_select(placements[1], 6, false)
+		"calibrate":   # the hand calibration circle, mid-countdown
+			_begin_calibration()
+		"collide":   # two objects dropped on the same spot: the second must end up beside the first
+			for body: int in [3, 4]:
+				_begin_add(body)
+				await get_tree().create_timer(0.3).timeout
+				_confirm_place(_desk_point(Vector3.ZERO))
+			_select(placements[1], 4, false)
+		"hand", "hand_off":   # hand occlusion pipeline check: one colour of the desk image acts as "skin"
+			_begin_add(_demo_view)
+			await get_tree().create_timer(0.3).timeout
+			_confirm_place(_desk_point(Vector3.ZERO))
+			_select(null)
+			await get_tree().create_timer(0.3).timeout
+			hand.visible = _demo == "hand"
+			# Below and left of the object, inside one colour bar of the recorded desk image: with
+			# "hand" the object is cut away wherever it lies over that colour (pretend it's a hand).
+			var desk: Dictionary = await hand.sample_region(ar.size * Vector2(0.44, 0.85), 20.0 * s)
+			hand.clear_backgrounds()   # placing learned the desk as background; forget it for this test
+			if not desk.is_empty():
+				hand.set_skin(desk.chroma, true)
+				print("hand demo: desk luma %.3f chroma %s" % [desk.luma, desk.chroma * 255.0])
+			else:
+				print("hand demo: no camera sample")
 	if _shot_path != "":
 		await get_tree().create_timer(1.0).timeout
 		await RenderingServer.frame_post_draw

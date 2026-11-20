@@ -119,6 +119,31 @@ func footprint_world() -> float:
 	return content.get_footprint() * scale
 
 
+# ---------------------------------------------------------------- collision volume
+# Every object is solid: an upright cylinder standing on its base, as wide as the footprint
+# (the selection ring) and as tall as the content (lift above the base, the same again on top).
+# main.gd keeps these cylinders apart, so objects never sink into each other.
+
+## Collision radius in metres at user scale [param at_scale].
+func collision_radius(at_scale: float = scale) -> float:
+	return content.get_footprint() * at_scale
+
+
+## Collision height in metres (base → top) at user scale [param at_scale].
+func collision_height(at_scale: float = scale) -> float:
+	return content.get_lift() * 2.0 * at_scale
+
+
+## True if this object, with its base at [param base] and user scale [param at_scale], would
+## overlap [param other] where it stands now. [param gap] keeps the rings from touching.
+func would_overlap(other: Placement, base: Vector3, at_scale: float = scale, gap: float = 0.0) -> bool:
+	var o: Vector3 = other.world_pose().origin
+	if base.y >= o.y + other.collision_height() or o.y >= base.y + collision_height(at_scale):
+		return false   # one is completely above the other (e.g. table vs floor)
+	var reach: float = collision_radius(at_scale) + other.collision_radius() + gap
+	return Vector2(base.x - o.x, base.z - o.z).length_squared() < reach * reach
+
+
 func world_pose() -> Transform3D:
 	return rig.global_transform
 

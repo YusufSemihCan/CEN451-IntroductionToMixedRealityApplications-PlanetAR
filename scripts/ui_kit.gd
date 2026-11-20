@@ -48,6 +48,7 @@ const ICONS: Dictionary = {
 	"sparkle": '<path d="M12 2.5c.6 4.8 2.7 6.9 7.5 7.5-4.8.6-6.9 2.7-7.5 7.5-.6-4.8-2.7-6.9-7.5-7.5 4.8-.6 6.9-2.7 7.5-7.5z" fill="#ffffff" stroke="none"/><circle cx="19" cy="19" r="1.4" fill="#ffffff" stroke="none"/>',
 	"help": '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.6 2.6 0 1 1 3.6 2.4c-.7.3-1.1.9-1.1 1.6v.6M12 17v.1"/>',
 	"gauge": '<path d="M4.5 17a8 8 0 1 1 15 0"/><path d="M12 13.5l4-4.5"/><circle cx="12" cy="14" r="1.5" fill="#ffffff"/>',
+	"hand": '<path d="M8 12.5V5.5a1.5 1.5 0 0 1 3 0V11M11 10.5V4a1.5 1.5 0 0 1 3 0v6.5M14 10.5V5.5a1.5 1.5 0 0 1 3 0v6"/><path d="M17 11.5V9a1.5 1.5 0 0 1 3 0v4.5a7.5 7.5 0 0 1-7.5 7.5h-1c-2.2 0-3.6-.8-4.9-2.2L3.5 15.5a1.5 1.5 0 0 1 2.2-2.1L8 15.5"/>',
 }
 
 static var _cache: Dictionary = {}
